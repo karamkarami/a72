@@ -340,10 +340,10 @@ for i = 1:size(ref, 1)
                 s.cpi.rowLen, s.dop.notchBins), max(abs(s.dop.window - w0 / norm(w0))) < 1e-12 && ...
                 s.dop.notchBins == round(c.cfar.notchWidth * ref{i, 2} * s.dop.nfft / s.cpi.rowLen)) && ok;
 end
-c.proc.dopplerWindow = 'kaiser';
+c.proc.dopplerWindow = 'unknown';
 msg = '';
 try, setup_radar(c); catch err, msg = err.message; end
-ok = report('refused: cfg.proc.dopplerWindow = ''kaiser''', ~isempty(strfind(msg, 'cfg.proc.dopplerWindow'))) && ok;
+ok = report('refused: cfg.proc.dopplerWindow = ''unknown''', ~isempty(strfind(msg, 'cfg.proc.dopplerWindow'))) && ok;
 
 %% 11) manual DDC record
 sA = setup_radar(base);

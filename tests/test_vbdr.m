@@ -42,13 +42,14 @@ end
 port = 50124;
 try
     rx = udp_receiver_open(port, 2);
+    closeRx = onCleanup(@() udp_sender_close(rx));
     tx = udp_sender_open(struct('host', '127.0.0.1', 'port', port, 'payloadBytes', 1400, 'format', 'vbdr'), ...
                          struct('format', 'vbdr', 'payloadBytes', 1000, 'nPackets', []));
     I2 = I(1:200, :);  Q2 = Q(1:200, :);
     tx = udp_send_pulse(tx, hdr, I2, Q2);
     [h, Ir, Qr] = udp_receive_pulse(rx, 'vbdr');
     udp_sender_close(tx);
-    clear rx
+    clear closeRx rx
     ok = check(isequal(Ir(:, 1:3), I2) && isequal(Qr(:, 1:3), Q2) && all(Ir(:, 4) == 0) && h.pulseNumber == 70000 && ...
                abs(h.antennaAz_deg - 90) < 1e-9 && abs(h.pri_s - 1e-3) < 1e-12 && abs(h.prevPri_s - 1.2e-3) < 1e-12 && ...
                h.loss == 0 && h.marker == hex2dec('5555') && h.nPackets == 2*ceil((64 + 8*200)/1000), ...

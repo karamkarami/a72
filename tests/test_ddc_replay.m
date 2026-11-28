@@ -42,6 +42,7 @@ filesOk = filesOk && isa(d.I, 'int16') && isequal(size(d.I), [res.sys.nDdc, 1]) 
 port = 50124;
 try
     rx = udp_receiver_open(port, 2);
+    closeRx = onCleanup(@() udp_sender_close(rx));
 catch err
     fprintf('DDC replay test: SKIPPED (no UDP support: %s)\n', err.message);
     ok = filesOk;
@@ -101,7 +102,7 @@ if exist(sender, 'file')
     end
     cText = sprintf('C sender (-v6 and -v7 files) %s', ternary(cOk, 'ok', 'FAIL'));
 end
-clear rx
+clear closeRx rx
 ok = filesOk && dataOk && timingOk && cOk;
 fprintf(['DDC recording and replay (%d PRIs in %.3f ms for %.3f ms of PRIs, delay median %.1f us, max %.1f us, ', ...
          'replay %d): files %s, data %s, timing %s, %s: %s\n'], numel(files), 1e3*stats.sent_s(end), 1e3*expected, ...
