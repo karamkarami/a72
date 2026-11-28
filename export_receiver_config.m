@@ -2,13 +2,15 @@ function export_receiver_config(cfg, fileName)
 %EXPORT_RECEIVER_CONFIG  Write the Linux receiver configuration.
 %   EXPORT_RECEIVER_CONFIG(cfg, fileName) preserves the complete receiver
 %   configuration, including parameters for the disabled processing blocks.
-%   The default destination is radar_receiver_linux/config/radar_config.bin.
+%   The default destination is radar_receiver_linux/config/radar_config.h.
+%   The header defines cfg, a C11 struct of type RadarConfigParameters.
+%   An explicit .bin destination writes the legacy runtime configuration.
 %
 %   Without MATLAB: the C program radar_export_config of the receiver project
 %   (CLion run configuration of the same name) reads radar_config.m itself and
 %   writes the same file (see the receiver README).
 %
-%   File format (little-endian): 8 bytes 'RADRXCFG', uint32 version (2),
+%   Binary file format (little-endian): 8 bytes 'RADRXCFG', uint32 version (2),
 %   uint32 number of records, then per record: char name[32] (zero padded),
 %   uint32 type (0 = real, 1 = complex), uint32 rows, uint32 cols, and
 %   rows*cols doubles in column-major order (complex: re, im pairs).
@@ -17,7 +19,7 @@ root = fileparts(mfilename('fullpath'));
 addpath(root, fullfile(root, 'src'));
 if nargin < 1, cfg = radar_config(); end
 if nargin < 2 || isempty(fileName)
-    fileName = fullfile(receiver_dir(), 'config', 'radar_config.bin');
+    fileName = fullfile(receiver_dir(), 'config', 'radar_config.h');
 end
 sys = setup_radar(cfg);
 
@@ -218,11 +220,45 @@ if strcmp(tk.method, 'tomht')                                            % TOMHT
     r{end+1} = {'tomhtParams', [q.pd, q.maxHyp, q.kBest, q.logHypPrune, q.nScan, q.confirmScore, q.deleteScore, q.pDelete]};
 end
 
-folder = fileparts(fileName);
-if ~isempty(folder) && ~exist(folder, 'dir'), mkdir(folder); end
-fid = fopen(fileName, 'w', 'ieee-le');
+[folder, ~, extension] = fileparts(fileName);
+if isempty(folder), folder = '.'; end
+if ~exist(folder, 'dir'), mkdir(folder); end
+if exist(fileName, 'dir'), error('Expected a file path, got directory %s', fileName); end
+
+% Write beside the destination. An interrupted or failed export keeps the last header.
+temporary = tempname(folder);
+fid = fopen(temporary, 'wb', 'ieee-le');
 if fid < 0, error('Cannot write %s', fileName); end
-cleanFile = onCleanup(@() fclose(fid));
+cleanup = onCleanup(@() remove_temporary(temporary));
+try
+    if strcmpi(extension, '.bin')
+        write_binary(fid, r);
+    else
+        write_receiver_config_header(fid, r);
+    end
+    [message, number] = ferror(fid);
+    if number, error('Cannot write %s: %s', fileName, message); end
+catch err
+    fclose(fid);
+    rethrow(err);
+end
+if fclose(fid) ~= 0, error('Cannot finish writing %s', fileName); end
+if exist('OCTAVE_VERSION', 'builtin')
+    % Octave's movefile invokes the shell; rename handles literal paths and replaces atomically.
+    [status, message] = rename(temporary, fileName);
+    ok = status == 0;
+else
+    [ok, message] = movefile(temporary, fileName, 'f');
+end
+if ~ok, error('Cannot replace %s: %s', fileName, message); end
+fprintf('Receiver configuration (%d records, %s PRF) written to %s\n', numel(r), cfg.prf.mode, fileName);
+end
+
+function remove_temporary(file)
+if exist(file, 'file'), delete(file); end
+end
+
+function write_binary(fid, r)
 fwrite(fid, 'RADRXCFG', 'char');
 fwrite(fid, [2 numel(r)], 'uint32');
 for i = 1:numel(r)
@@ -239,6 +275,4 @@ for i = 1:numel(r)
         fwrite(fid, [real(value(:)).'; imag(value(:)).'], 'double');
     end
 end
-clear cleanFile;                              % close before reporting
-fprintf('Receiver configuration (%d records, %s PRF) written to %s\n', numel(r), cfg.prf.mode, fileName);
 end

@@ -87,10 +87,11 @@ for rate = [2e6 4e6]
     save(cfg.files.(key), 'h1', 'h2', 'madeFor', '-v7');
 end
 
-%% 3) Elevation DBF matrix: 21 beams equally spaced in u = sin(angle from broadside)
+%% 3) Elevation DBF matrix: beams equally spaced in u = sin(angle from broadside)
 if doAll || strcmpi(which, 'dbf')
-    nElements  = cfg.ant.nElements;
-    nBeams     = 21;
+    madeFor    = dbf_matrix_parameters(cfg);
+    nElements  = madeFor.nElements;
+    nBeams     = madeFor.nBeams;
     uFirst     = sind(0.5 - cfg.ant.tilt_deg);     % lowest beam 0.5 deg above the horizon
     uStep      = 1.2 * 0.886 / (nElements * cfg.ant.elementSpacing_lambda);   % 3 dB beamwidth in u
     uLast      = min(uFirst + (nBeams-1)*uStep, sind(60 - cfg.ant.tilt_deg)); % at most 60 deg elevation
@@ -100,8 +101,6 @@ if doAll || strcmpi(which, 'dbf')
     n          = 0:nElements-1;
     W          = (taper(:).' .* exp(-1j*2*pi*elementSpacing_m/lambda * beamU * n));
     W          = W ./ sqrt(sum(abs(W).^2, 2));     % unit noise gain for every beam
-    madeFor = struct('fc', cfg.fc, 'nElements', nElements, 'tilt_deg', cfg.ant.tilt_deg, ...
-                     'spacing', cfg.ant.elementSpacing_lambda);     %#ok<NASGU>
     save(cfg.files.dbf, 'W', 'beamEl_deg', 'madeFor', '-v7');
 end
 

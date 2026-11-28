@@ -52,6 +52,7 @@ cfg.sim.seed = p.seed;
 cfg.sim.nScans = p.nScans;
 cfg.prf.mode = p.prf;
 cfg.ant.nElements = p.nElements;
+if p.nElements == 48, cfg.ant.nBeams = 21; end  % reference geometry for the historical scenarios
 cfg.track.method = p.method;
 if strcmp(p.terrain, 'off')
     cfg.clutter.enable = false;

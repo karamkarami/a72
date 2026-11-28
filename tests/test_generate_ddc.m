@@ -2,7 +2,7 @@ function ok = test_generate_ddc()
 %TEST_GENERATE_DDC  DDC files from generate_ddc_files.m (parfor over the PRIs).
 %   1. Without thermal and ADC noise every PRI is deterministic: the files of
 %      generate_ddc_files must be bit-identical to those that run_radar_sim
-%      records (cfg.io.saveDdc), header included (48 elements, clutter, one
+%      records (cfg.io.saveDdc), header included (24 elements, clutter, one
 %      target, 2 MHz and 4 MHz DDC output).
 %   2. With noise, a second run over a part of the sector must give the same
 %      files for the pulses it shares with the first run: the random numbers

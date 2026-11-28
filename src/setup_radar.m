@@ -483,10 +483,12 @@ end
 % column per listed element: then it is used as it is).
 sys.dbf.enabled = sys.nChUsed > 1;
 if sys.dbf.enabled
-    dbfF = load_input(cfg, 'dbf', struct('fc', cfg.fc, 'nElements', sys.nCh, 'tilt_deg', cfg.ant.tilt_deg, ...
-                                         'spacing', cfg.ant.elementSpacing_lambda));
+    dbfF = load_input(cfg, 'dbf', dbf_matrix_parameters(cfg));
     if size(dbfF.W, 2) ~= sys.nCh && size(dbfF.W, 2) ~= sys.nChUsed
         error('The DBF matrix has %d columns but cfg.ant.nElements = %d.', size(dbfF.W, 2), sys.nCh);
+    end
+    if isempty(dbfF.beamEl_deg) || size(dbfF.W, 1) ~= numel(dbfF.beamEl_deg)
+        error('The DBF matrix must have one row per beam elevation.');
     end
     sys.dbf.W = dbfF.W;
     if size(sys.dbf.W, 2) == sys.nCh && ~isequal(sys.chDbf, 1:sys.nCh)   % the sub-array of these elements

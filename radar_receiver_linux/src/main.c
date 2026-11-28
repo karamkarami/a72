@@ -2,8 +2,8 @@
  * main.c - radar receiver: capture DDC samples from UDP in the DBF input buffers.
  *
  *   radar_receiver [options]
- *     --config FILE          receiver configuration from export_receiver_config.m
- *                            (default config/radar_config.bin)
+ *     --config FILE          legacy binary configuration override
+ *                            (default compiled from config/radar_config.h)
  *     --port N               UDP port of the DDC stream (default 50000)
  *     --format rddc|vbdr     packet format of the DDC stream (default: of the configuration,
  *                            cfg.udp.format): 'rddc' or 'vbdr' (the VBDR board, README)
@@ -118,6 +118,8 @@ static void on_signal(int sig)
     g_stop = 1;
 }
 
+static const char embeddedConfigSource[] = "config/radar_config.h (embedded)";
+
 static void usage(void)
 {
     puts("Capture DDC samples at the DBF input. Plot extraction and tracking receive empty inputs.\n"
@@ -134,13 +136,13 @@ static void usage(void)
          "                      [--queue N] [--no-skip] [--cfar-threshold DB]\n"
          "                      [--log-dir DIR] [--log-name NAME] [--log-blocks ddc,dbf,mf,doppler,detection,screen]\n"
          "                      [--ffmpeg PATH] [--record-audio SPEC] [--record-fps N]\n"
-         "                      [--rt-priority N] [--cpus LIST] [--input-cpus LIST] [--mlock]");
+         "                      [--rt-priority N] [--cpus LIST] [--input-cpus LIST] [--mlock]\n"
+         "Defaults come from the compiled config/radar_config.h. --config FILE loads a legacy binary instead.");
 }
 
 static int parse_options(int argc, char **argv, Options *o)
 {
     memset(o, 0, sizeof(*o));
-    o->configPath = "config/radar_config.bin";
     o->port = 50000;
     o->baud = 921600;
     o->serialContent = "detections";
@@ -470,7 +472,7 @@ static void start_log(App *app, Processor *proc, const char *folder, const char 
     if (app->log) return;
     RuntimeParams rt;                                  /* the state now, for radar_parameters.mat */
     memset(&rt, 0, sizeof rt);
-    rt.configPath = app->opt.configPath;
+    rt.configPath = app->opt.configPath ? app->opt.configPath : embeddedConfigSource;
     rt.alpha = processor_cfar_alpha(proc);
     rt.threads = processor_threads(proc);
     rt.slowTimeSkipping = app->opt.replayPath == NULL && !app->opt.noSkip;   /* empty extractor updates may be skipped when behind */
@@ -875,10 +877,19 @@ int main(int argc, char **argv)
     if (r != 0) return r < 0 ? 2 : 0;
 
     char err[256] = "";
-    if (radar_config_load(app.opt.configPath, &app.cfg, err, sizeof err) != 0) {
+    const char *configPath = app.opt.configPath;
+    const char *extension = configPath ? strrchr(configPath, '.') : NULL;
+    if (extension && (!strcmp(extension, ".h") || !strcmp(extension, ".H"))) {
+        fprintf(stderr, "--config expects a legacy .bin file. To use a header, replace config/radar_config.h and rebuild the receiver.\n");
+        return 2;
+    }
+    int loaded = configPath ? radar_config_load(configPath, &app.cfg, err, sizeof err)
+                            : radar_config_load_default(&app.cfg, err, sizeof err);
+    if (loaded != 0) {
         fprintf(stderr, "configuration: %s\n", err);
         return 1;
     }
+    fprintf(stderr, "Configuration: %s\n", configPath ? configPath : embeddedConfigSource);
     if (app.opt.format) app.cfg.udpFormat = !strcmp(app.opt.format, "vbdr") ? UDP_FORMAT_VBDR : UDP_FORMAT_RDDC;
     if (app.cfg.udpFormat == UDP_FORMAT_VBDR && app.cfg.chNeeded > 4) {
         fprintf(stderr, "configuration: the VBDR stream carries 4 channels, the configuration uses the element %d "

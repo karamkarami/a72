@@ -42,12 +42,11 @@ function stats = replay_ddc_udp(folder, varargin)
 %   microseconds of its time when the computer is fast enough. Reading the
 %   files never delays a PRI: it is done only while the next datagram is not
 %   yet due. Keep in mind:
-%   * One PRI of the default radar (48 elements) is 342 kB, i.e. 2.7 Gbit/s
-%     at a 1 ms PRI: this needs localhost or 10 Gbit Ethernet.
-%   * Every datagram costs a fixed time in MATLAB (tens of microseconds). With
-%     1400-byte payloads a PRI is 245 datagrams, too many for 1 ms; use
-%     'payloadBytes' 65400 (6 datagrams; the network stack fragments them;
-%     the C receiver accepts any payload size).
+%   * The default 24 elements and 1770 samples produce 169,920 bytes per PRI,
+%     or 1.36 Gbit/s of payload at a 1 ms PRI.
+%   * A 1400-byte payload takes 122 datagrams per default PRI. A 65,400-byte
+%     payload takes three datagrams and requires IP fragmentation on a
+%     standard Ethernet link.
 %   * Reading a file can take longer than one PRI; preload the files
 %     ('preloadMB') when the idle time is too short to read them.
 %   stats.late_s shows whether the timing was kept. For exact real-time

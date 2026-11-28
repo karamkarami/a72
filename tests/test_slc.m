@@ -19,7 +19,7 @@ function ok = test_slc(quick)
 %      C receiver, which logs the DDC output): the same power (1 dB) and phase step
 %   4) with SLC enabled in the exported configuration, logged C receiver inputs
 %      match the original DDC samples; no DBF or SLC output files are produced
-%   5) DBF of the elements [3 10 17 40] and SLC with [1 48] in run_radar_sim (the selection by
+%   5) DBF of the elements [3 10 17 23] and SLC with [1 24] in run_radar_sim (the selection by
 %      element number), the single-element main channel with an SLC (no DBF), the 'slc' display
 %      of the PPI only with the SLC
 %   7) configuration variants with the SLC and a jammer: radar modes 0, 1 (LFM), 2 (long range),
@@ -189,7 +189,7 @@ if exist(recv, 'file') && exist(send, 'file')
     c.display.enable = false;  c.console.enable = false;  c.io.saveRaw = false;
     c.io.ddcFolder = fullfile(out, 'ddc_pulses');
     c.sim.sectors_deg = [59.85 60.15];  c.targets = c.targets(1);
-    c.rx.nChannelsUsedDbf = 1:44;  c.rx.nChannelsUsedSlc = 45:48;  c.slc.enable = true;
+    c.rx.nChannelsUsedDbf = 1:20;  c.rx.nChannelsUsedSlc = 21:24;  c.slc.enable = true;
     if exist(c.io.ddcFolder, 'dir'), rmdir(c.io.ddcFolder, 's'); end
     generate_ddc_files(c, 0);
     files = dir(fullfile(c.io.ddcFolder, 'ddc_*.mat'));
@@ -223,11 +223,11 @@ end
 
 %% 5) element selection, single main element, PPI modes
 c5 = radar_config();
-c5.rx.nChannelsUsedDbf = [3 10 17 40];  c5.rx.nChannelsUsedSlc = [1 48];  c5.slc.enable = true;
+c5.rx.nChannelsUsedDbf = [3 10 17 23];  c5.rx.nChannelsUsedSlc = [1 24];  c5.slc.enable = true;
 s5 = setup_radar(c5);
 modes = ppi_display_modes(s5);
-ok = check(isequal(s5.chDbf, [3 10 17 40]) && isequal(s5.slc.ch, [1 48]) && any(strcmp(modes, 'slc')) && ...
-           any(strcmp(modes, 'dbf')), 'DBF [3 10 17 40], SLC [1 48]: the display modes have DBF and SLC out') && ok;
+ok = check(isequal(s5.chDbf, [3 10 17 23]) && isequal(s5.slc.ch, [1 24]) && any(strcmp(modes, 'slc')) && ...
+           any(strcmp(modes, 'dbf')), 'DBF [3 10 17 23], SLC [1 24]: the display modes have DBF and SLC out') && ok;
 c5.rx.nChannelsUsedDbf = 5;  c5.rx.nChannelsUsedSlc = [6 7];
 s5 = setup_radar(c5);
 modes = ppi_display_modes(s5);
@@ -263,7 +263,7 @@ variants = {'mode 0 (phase codes)', {}
             'staggered PRF', {'prf.mode', 'staggered'}
             'scan-to-scan PRF', {'prf.mode', 'scan2scan'}
             'training interval of the long pulse 60 ... 75 km, QRD-RLS', {'slc.trainRange_m.long', [60e3 75e3]; 'slc.algorithm', 'qrd-rls'}
-            'two jammers, 3 auxiliary elements, NLMS', {'rx.nChannelsUsedSlc', [46 47 48]; 'rx.nChannelsUsedDbf', 1:45; ...
+            'two jammers, 3 auxiliary elements, NLMS', {'rx.nChannelsUsedSlc', [22 23 24]; 'rx.nChannelsUsedDbf', 1:21; ...
                 'jammer.erp_W', [2 1]; 'jammer.az_deg', [60 61]; 'jammer.el_deg', [2 -5]; 'jammer.range_m', [50e3 30e3]; ...
                 'jammer.bandwidth_Hz', [10e6 10e6]; 'slc.algorithm', 'nlms'}
             'VBDR: main CH1, SLC with CH2 ... CH4 (J1 ... J3)', {'udp.format', 'vbdr'; 'rx.nChannelsUsedDbf', 1; ...
@@ -271,7 +271,7 @@ variants = {'mode 0 (phase codes)', {}
 for k = 1:size(variants, 1)
     c = radar_config();
     c.display.enable = false;  c.console.enable = false;  c.io.saveRaw = false;  c.clutter.enable = false;
-    c.rx.nChannelsUsedDbf = 1:44;  c.rx.nChannelsUsedSlc = 45:48;  c.slc.enable = true;
+    c.rx.nChannelsUsedDbf = 1:20;  c.rx.nChannelsUsedSlc = 21:24;  c.slc.enable = true;
     c.jammer.enable = true;  c.targets = c.targets(1);
     sets = '';
     for j = 1:size(variants{k, 2}, 1)
@@ -288,7 +288,7 @@ for k = 1:size(variants, 1)
         if exist(exe, 'file')
             fm = [tempname() '.bin'];  fc = [tempname() '.bin'];
             evalc('export_receiver_config(c, fm)');
-            base = ['cfg.rx.nChannelsUsedDbf = 1:44; cfg.rx.nChannelsUsedSlc = 45:48; cfg.slc.enable = true; ' ...
+            base = ['cfg.rx.nChannelsUsedDbf = 1:20; cfg.rx.nChannelsUsedSlc = 21:24; cfg.slc.enable = true; ' ...
                     'cfg.jammer.enable = true; cfg.clutter.enable = false; '];
             [st, msg] = system(sprintf('"%s" --quiet --out "%s" --set "%s%s"', exe, fc, base, sets));
             same = st == 0 && same_records_slc(fm, fc);
@@ -310,6 +310,8 @@ if ~quick
     c6.targets = c6.targets(3);                                % T3: 34 km, el 10 deg, at az 160 deg
     c6.targets.rcs_m2 = 0.002;  c6.sim.swerling = 0;
     c6.sim.sectors_deg = [153 167];                            % (the hills: 100 ... 160 deg, 3 ... 12 km)
+    % Keep the reference aperture for this fixed-SNR scenario.
+    c6.ant.nElements = 48;  c6.ant.nBeams = 21;
     c6.rx.nChannelsUsedDbf = 1:44;  c6.rx.nChannelsUsedSlc = 45:48;
     c6.jammer.az_deg = 160;  c6.jammer.el_deg = 2;  c6.jammer.erp_W = 2;
     runs = {'no jammer, no SLC', false, ''; 'jammer, no SLC', true, ''};

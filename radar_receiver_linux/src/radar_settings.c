@@ -5,33 +5,14 @@
  * radar_config.m is evaluated as by radar_export_config (mfile.c): once for the common settings
  * (cfg.board, cfg.fcMin_Hz / fcMax_Hz, cfg.modes) and once per mode of cfg.modes.available
  * ("cfg.modes.active = k; cfg = apply_radar_mode(cfg);"). A new mode / phase code / stagger pair /
- * rotation speed / carrier gives a new receiver configuration: the same export with these
- * settings as statements (radar_export_run of export_config.c) into a temporary file, loaded
- * with radar_config_load.
- */
-#if defined(_WIN32)
-#  ifndef _CRT_SECURE_NO_WARNINGS
-#    define _CRT_SECURE_NO_WARNINGS
-#  endif
-#  include <process.h>
-#  define getpid _getpid
-#else
-#  ifndef _POSIX_C_SOURCE
-#    define _POSIX_C_SOURCE 200809L
-#  endif
-#  include <unistd.h>
-#endif
-
+ * rotation speed / carrier regenerates the parameter records in memory. */
 #include <math.h>
 #include <stdio.h>
-#include <stdlib.h>
 #include <string.h>
 
+#include "config_records.h"
 #include "mfile.h"
 #include "radar_rx.h"
-
-/* export_config.c compiled with RADAR_EXPORT_LIBRARY */
-int radar_export_run(const char *mPath, const char *const *sets, int nSets, const char *outPath, char *err, size_t errLen);
 
 static const char *g_pulseName[N_PULSES] = { "short", "long" };
 
@@ -259,20 +240,7 @@ int board_build_config(const BoardInfo *bi, int mode, const ModeSettings *s, Rad
     int nSets = 0;
     for (int i = 0; i < bi->nSets; i++) sets[nSets++] = bi->sets[i];
     for (int i = 0; i < n; i++) sets[nSets++] = extra[i];
-    const char *tmp = getenv("TMPDIR");
-    if (!tmp || !tmp[0]) tmp = getenv("TEMP");
-    if (!tmp || !tmp[0]) tmp = getenv("TMP");
-#ifdef _WIN32
-    if (!tmp || !tmp[0]) tmp = ".";
-#else
-    if (!tmp || !tmp[0]) tmp = "/tmp";
-#endif
-    char path[1100];
-    snprintf(path, sizeof path, "%s/radar_receiver_%d_mode.bin", tmp, (int)getpid());
-    if (radar_export_run(bi->mPath, sets, nSets, path, err, errLen) != 0) return -1;
-    const int r = radar_config_load(path, cfg, err, errLen);
-    remove(path);
-    return r;
+    return radar_export_run(bi->mPath, sets, nSets, cfg, err, errLen);
 }
 
 void board_settings_of_config(const BoardInfo *bi, const RadarConfig *cfg, ModeSettings *s)

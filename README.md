@@ -1,7 +1,7 @@
 # Rotating search radar simulator (MATLAB)
 
 A simple, modular MATLAB simulation of a 170 MHz (VHF) rotating search radar. The
-receive antenna is a column of 48 elements (selectable) with digital
+receive antenna is a column of 24 elements by default with digital
 beamforming (DBF) in elevation, and every PRI holds a short and a long
 sub-pulse. Everything from the 120 MHz ADC samples on the 30 MHz IF down to
 the PPI display is simulated. Each processing block is a short function in
@@ -20,25 +20,25 @@ build, board controls and PPI, see the [receiver guide](radar_receiver_linux/REA
 ```
  PRI:  short pulse 25 us at 0 | receive (near range) | long pulse 150 us at 200 us | receive (far range)
  per target: position from its motion -> power from the radar equation (Swerling 1)
- echoes + clutter + Tx leakage (40 dB isolation), 30 MHz IF, 48 elements
+ echoes + clutter + Tx leakage (40 dB isolation), 30 MHz IF, 24 elements
  x STC (attenuation over the receive window) + thermal noise
  x receiver gain (60 dB) -> ADC 120 MHz, 16 bit, ENOB 12.7 -> int16
         |                       \--> optional raw data: output/raw_pulses/pulse_<n>.mat
         v
  DDC: x*cos(30 MHz) | x*(-sin(30 MHz)) -> FIR h1, /10 -> FIR h2, /6 (2 MHz) or /3 (4 MHz)
       (int16 coefficients with 13 fractional bits, time-domain sliding valid convolutions,
-       every stage rounded and saturated to int16)                     -> int16 [nDdc x 48]
+       every stage rounded and saturated to int16)                     -> int16 [nDdc x 24]
         |                       \--> optional DDC files: output/ddc_pulses/ddc_<n>.mat
         |                             (replay_ddc_udp.m sends them later with the PRI timing)
         |                       \--> optional UDP: int16 DDC output + pulse/scan/azimuth header
         |                             (-> Linux receiver, store raw I/Q at DBF input)
         v  split in time: short-pulse samples | long-pulse samples
- DBF (21 x 48 matrix, off for 1 element; the elements cfg.rx.nChannelsUsedDbf) -> [21 beams x nSamples] per sub-pulse
+ DBF (20 x 24 matrix, off for 1 element; the elements cfg.rx.nChannelsUsedDbf) -> [20 beams x nSamples] per sub-pulse
  SLC (optional, cfg.slc): every beam minus the auxiliary elements cfg.rx.nChannelsUsedSlc with adaptive
-         weights (QRD-SMI, QRD-RLS or NLMS, trained in every PRI)  -> [21 beams x nSamples]
+         weights (QRD-SMI, QRD-RLS or NLMS, trained in every PRI)  -> [20 beams x nSamples]
  Pulse compression (valid convolution): matched filter (range window for LFM, cfg.proc.rangeWindow) or, for a phase code,
-         the mismatch filter of inputs/phase_code.mat      -> [21 beams x nRange]   (range/delay axes)
- CPI buffer (circular, the pulses of one CPI)              -> [21 x nRange x 114], short and long
+         the mismatch filter of inputs/phase_code.mat      -> [20 beams x nRange]   (range/delay axes)
+ CPI buffer (circular, the pulses of one CPI)              -> [20 x nRange x 114], short and long
  MTI  fixed PRF: 3-pulse canceller | staggered: weights from file | or an FIR filter from file (cfg.mti.type)
  Doppler fixed: window + FFT 128 (next power of 2 of 114) | staggered: de-interleave, window, FFT 32, NCI,
          or the NUFFT of the whole CPI on a velocity grid (cfg.proc.staggerDoppler = 'nufft')
@@ -130,8 +130,7 @@ take it into account:
   track velocities are unambiguous at the end of the processing in both
   modes.
 * **Antenna and clutter.** The element spacing stays 0.66 wavelength
-  (1.16 m: the 48-element column is 56 m high), so the patterns and the DBF
-  matrix are the same as before. The internal clutter motion (0.1 m/s) is
+  (about 1.16 m at 170 MHz). The internal clutter motion (0.1 m/s) is
   0.1 Hz; the clutter spectrum is set by the scan modulation, as before.
 * **Processing time.** False detections (clutter residue, sidelobes of
   very strong targets, a CFAR threshold lowered in the PPI) slow the
@@ -287,15 +286,15 @@ C receiver (see `radar_receiver_linux/README.md`):
 
 ```matlab
 cfg = radar_config;  cfg.udp.enable = true;
-export_receiver_config(cfg);        % configuration file for the C receiver
-% start radar_receiver_linux/build/radar_receiver --ppi, then:
+export_receiver_config(cfg);        % write config/radar_config.h in the Linux project
+% Rebuild the receiver, start radar_receiver_linux/build/radar_receiver --ppi, then:
 results = run_radar_sim(cfg);
 ```
 
 The configuration file of the C receiver can also be written without
 MATLAB: the program `radar_export_config` of the receiver project (a run
 configuration of the same name in CLion) reads `radar_config.m` itself and
-writes the same `config/radar_config.bin` (see `radar_receiver_linux/README.md`,
+writes `config/radar_config.h` (see `radar_receiver_linux/README.md`,
 "Configuration without MATLAB").
 
 `make_input_files.m` creates the default input files in `inputs/`. The
@@ -312,7 +311,7 @@ file was built for other values (for example after you change
 | `modes/radar_config_mode_<k>.m` | the settings of radar mode k = 0 ... 7: waveforms (each sub-pulse on or off), transmit times, receive windows, DDC record, PRF, files, STC and the whole receiver processing chain (see "Radar modes") |
 | `src/apply_radar_mode.m` | runs the mode file of `cfg.modes.active` |
 | `src/select_prf_profile.m` | scan-to-scan PRF: the slow-time settings (CPI, FFT, Doppler axis, noise gains, notch) of the PRF of a scan |
-| `export_receiver_config.m` | writes the configuration of the C receiver (`radar_receiver_linux/config/radar_config.bin`; without MATLAB: `radar_export_config` of the receiver project) |
+| `export_receiver_config.m` | writes the configuration of the C receiver (`radar_receiver_linux/config/radar_config.h`; without MATLAB: `radar_export_config` of the receiver project) |
 | `run_radar_sim.m` | main loop: generation, recording, DDC/streaming, processing, display |
 | `replay_ddc_udp.m` | sends recorded DDC files (`ddc_<n>.mat`) over UDP, unchanged, with the original PRI timing |
 | `src/swlog_to_ddc.m` | converts a DDC log of the real receiver (`.swlog`, format of `SwlogReader.m`: 84-byte header + float32 I/Q of 4 channels, log modes 0 ... 3) into DDC files `ddc_<n>.mat` of this project (one per PRI, int16, the receive windows at their place in the DDC record, header from the PRF counter and azimuth); options for the PRI, DDC rate, t0, channels, scale. The receiver configuration must match (channels, DDC rate, record length, windows) |
@@ -643,8 +642,8 @@ there, at the same beam and Doppler, behind very strong far targets.
   it). The C receiver reads all of this from its configuration
   (`<pulse>_enable`, `_fc_Hz`, `_beamU`, `trackVrSpanPulse`).
 * **Elements and DBF:** the antenna has a fixed 4.1 deg beam in azimuth
-  and a column of `cfg.ant.nElements` elements (default 48) spaced 0.66
-  wavelength in elevation. The default DBF matrix forms 21 beams equally
+  and a column of `cfg.ant.nElements` elements (default 24) spaced 0.66
+  wavelength in elevation. The default DBF matrix forms 20 beams (`cfg.ant.nBeams`) equally
   spaced in sine space with a Taylor taper. With 1 element the DBF block is
   skipped, the single channel goes straight to the matched filter, and
   plots carry no elevation (NaN).
@@ -1185,8 +1184,8 @@ pinned tips stay while new maps arrive. The PPI is drawn small
 next to the map, so both can be watched live. The map is taken from the
 processing whichever tab is shown, so the map and the plot below it are always
 up to date (at the display updates, at most
-`cfg.display.rdRate_Hz` times a second, default 10; also the rate of the C
-receiver's tab, exported to `radar_config.bin`); the panel
+`cfg.display.rdRate_Hz` times a second, default 10; also retained in the C
+receiver's configuration header); the panel
 on the right serves both tabs.
 
 The panel on the right has:
@@ -1201,7 +1200,7 @@ The panel on the right has:
   `cfg.display.maxDetections` (100 000) detections are kept.
   *Video (DDC, elements averaged)*: the raw video instead of plots and
   detections. In every PRI the DDC output of the elements is averaged
-  non-coherently (mean of I^2 + Q^2 over the 48 elements, before the
+  non-coherently (mean of I^2 + Q^2 over the selected elements, before the
   beamforming and the pulse compression); the receive intervals of the short
   and the long sub-pulse are cut out of it and joined (the short-pulse
   samples up to the first long-pulse range cell, then the long-pulse
@@ -1315,8 +1314,8 @@ DDC rate and the receive interval (DDC samples) of each sub-pulse. The
 number of DDC samples and the receive intervals depend only on the record
 length (pulse timing, `cfg.rx.maxRange_m`), the DDC filters and the
 decimation, not on the CFAR method or the pulse compression filters, so a
-receiver set up with another CFAR method or filter accepts the stream. At 80 km instrumented range
-one PRI is about 9.5 MB of raw data (a full scan of 10 000 PRIs is about
+receiver set up with another CFAR method or filter accepts the stream. In the earlier
+48-element, 80 km configuration, one PRI held about 9.5 MB of raw data (a full scan of 10 000 PRIs is about
 95 GB) and 342 kB of DDC output (3.4 GB per scan; twice that with the
 4 MHz DDC output). Use `cfg.sim.sectors_deg` or a smaller
 `cfg.rx.maxRange_m` for long runs.
@@ -1410,16 +1409,15 @@ stats = replay_ddc_udp('output/ddc_pulses', 'host', '192.168.1.20', 'port', 5000
   `'speed'` replays faster or slower.
 * `stats.sent_s` (send time of every PRI) and `stats.late_s` (its delay)
   show whether the timing was kept; a summary is printed at the end.
-* Data rate: one PRI of the default radar is 342 kB, 2.7 Gbit/s at a 1 ms
-  PRI (localhost or 10 Gbit Ethernet). MATLAB needs tens of microseconds
-  per datagram, so use few datagrams per PRI: `'payloadBytes', 65400` gives 6
-  datagrams per PRI (the network stack fragments them; the C receiver accepts
-  datagrams up to 64 kB) instead of 245 with 1400 bytes.
+* The default 24-element configuration produces 169,920 bytes of DDC data per
+  PRI, or 1.36 Gbit/s at a 1 ms PRI before headers. With a 1400-byte payload
+  this takes 122 datagrams. A 65,400-byte payload takes three datagrams and
+  requires IP fragmentation on a standard Ethernet link.
 
 For exact real-time timing use the C sender `radar_stream_send` of
 `radar_receiver_linux/` (see its README). It reads the same folder (files saved
 with `-v6` or `-v7`; without zlib a built-in inflate reads `-v7`), sends the same datagrams, and
-keeps the PRI timing within microseconds at 2.7 Gbit/s:
+preserves the PRI timing recorded in their headers:
 
 ```sh
 radar_receiver_linux/build/radar_stream_send output/ddc_pulses --host 192.168.1.20 --port 50000
@@ -1432,8 +1430,8 @@ With `cfg.udp.enable = true`, the **DDC output** of every PRI (signed
 `cfg.udp.host:port`. Each datagram has a 64-byte little-endian header
 followed by int16 (I, Q) pairs, channel after channel. The default payload
 of 1400 bytes keeps each datagram within a standard 1500-byte Ethernet MTU.
-One PRI of the default radar is 48 x 1781 x 4 bytes = 342 kB in 245
-datagrams.
+One default PRI contains 24 channels × 1770 samples × 4 bytes per I/Q pair
+= 169,920 payload bytes in 122 datagrams.
 
 | Bytes | Type | Field |
 |---|---|---|

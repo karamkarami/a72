@@ -63,7 +63,7 @@ function info = swlog_to_ddc(logPath, outFolder, varargin)
 %     longDdcIdx     ([0 0] = no window)
 %     fs_Hz, fIF_Hz, fc_Hz, rxStart_s, shortTx_s, longTx_s, shortFc_Hz, longFc_Hz
 %                    NaN (not in the log; the receiver takes them from its
-%                    configuration, radar_config.bin)
+%                    configuration, compiled from config/radar_config.h by default)
 %     logMode        log mode (0 ... 3)
 %     logRecord      record number in the log (1-based)
 %     logPrfCounter  PRF counter of the log

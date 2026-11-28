@@ -5,6 +5,7 @@
  * record: char name[32], uint32 type (0 real, 1 complex), uint32 rows,
  * uint32 cols, rows*cols doubles (complex: re, im pairs), column-major.
  */
+#include "config_records.h"
 #include "radar_rx.h"
 
 #include <math.h>
@@ -13,14 +14,10 @@
 #include <stdlib.h>
 #include <string.h>
 
-typedef struct {
-    char     name[33];
-    uint32_t isComplex, rows, cols;
-    double  *data;          /* rows*cols values (complex: 2*rows*cols) */
-} Record;
+typedef RadarConfigRecord Record;
 
 typedef struct {
-    Record *rec;
+    const Record *rec;
     int     n;
     char   *err;
     size_t  errLen;
@@ -131,18 +128,19 @@ static int read_records(FILE *f, RecordSet *rs)
     }
     if (fread(magic, 1, 8, f) != 8 || memcmp(magic, "RADRXCFG", 8) != 0 ||
         fread(head, sizeof(uint32_t), 2, f) != 2 || head[0] != 2) {
-        set_error(rs, "not a receiver configuration file of version 2: export it again with export_receiver_config.m");
+        set_error(rs, "not a version 2 RADRXCFG binary: select a .bin output when exporting for --config");
         return -1;
     }
     if (head[1] > 10000) {
         set_error(rs, "corrupt configuration file (%u records)", head[1]);
         return -1;
     }
-    rs->rec = calloc(head[1] > 0 ? head[1] : 1, sizeof(Record));
-    if (!rs->rec) { set_error(rs, "out of memory"); return -1; }
+    Record *records = calloc(head[1] > 0 ? head[1] : 1, sizeof *records);
+    if (!records) { set_error(rs, "out of memory"); return -1; }
+    rs->rec = records;
     rs->n = (int)head[1];
     for (int i = 0; i < rs->n; i++) {
-        Record *r = &rs->rec[i];
+        Record *r = &records[i];
         uint32_t dims[3];
         if (fread(r->name, 1, 32, f) != 32 || fread(dims, sizeof(uint32_t), 3, f) != 3) {
             set_error(rs, "truncated configuration file");
@@ -159,8 +157,9 @@ static int read_records(FILE *f, RecordSet *rs)
             return -1;
         }
         size_t count = (size_t)r->rows * r->cols * (r->isComplex ? 2 : 1);
-        r->data = malloc(sizeof(double) * (count > 0 ? count : 1));
-        if (!r->data || fread(r->data, sizeof(double), count, f) != count) {
+        double *data = malloc(sizeof(double) * (count > 0 ? count : 1));
+        r->data = data;
+        if (!data || fread(data, sizeof(double), count, f) != count) {
             set_error(rs, "truncated configuration file (record '%s')", r->name);
             return -1;
         }
@@ -168,25 +167,31 @@ static int read_records(FILE *f, RecordSet *rs)
     return 0;
 }
 
-static void free_records(RecordSet *rs)
-{
-    for (int i = 0; i < rs->n; i++) free(rs->rec[i].data);
-    free(rs->rec);
-}
-
 int radar_config_load(const char *path, RadarConfig *cfg, char *err, size_t errLen)
 {
     RecordSet rs = { NULL, 0, err, errLen, 0 };
-    memset(cfg, 0, sizeof(*cfg));
+    memset(cfg, 0, sizeof *cfg);
     FILE *f = fopen(path, "rb");
     if (!f) {
         if (err && errLen) snprintf(err, errLen, "cannot open %s", path);
         return -1;
     }
-    int ok = read_records(f, &rs) == 0;
+    int result = read_records(f, &rs);
     fclose(f);
+    if (result == 0) result = radar_config_from_records(rs.rec, rs.n, cfg, err, errLen);
+    /* Only the legacy file reader allocates the table and its payloads. */
+    for (int i = 0; i < rs.n; i++) free((void *)rs.rec[i].data);
+    free((void *)rs.rec);
+    return result;
+}
 
-    if (ok) {
+int radar_config_from_records(const RadarConfigRecord *records, int count, RadarConfig *cfg,
+                              char *err, size_t errLen)
+{
+    RecordSet rs = { records, count, err, errLen, 0 };
+    memset(cfg, 0, sizeof *cfg);
+    if (!records || count <= 0) set_error(&rs, "empty receiver configuration");
+    if (!rs.failed) {
         cfg->nCh             = get_int(&rs, "nCh");
         {                                              /* optional: every channel in older files */
             const Record *r = find_optional(&rs, "nChUsed");
@@ -670,8 +675,7 @@ int radar_config_load(const char *path, RadarConfig *cfg, char *err, size_t errL
             }
         }
     }
-    free_records(&rs);
-    if (!ok || rs.failed) {
+    if (rs.failed) {
         radar_config_free(cfg);
         return -1;
     }

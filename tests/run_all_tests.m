@@ -32,6 +32,7 @@ for pulse = {'short', 'long'}
                        @() test_snr_budget('fixed', pulse{1}, 'lfm', 48, 4e6)}; %#ok<SAGROW>
 end
 
+tests(end+1, :) = {'Receiver configuration C header', @test_receiver_config_header};
 tests(end+1, :) = {'UDP streaming of the DDC output', @test_udp_stream};
 tests(end+1, :) = {'VBDR stream and board commands', @test_vbdr};
 tests(end+1, :) = {'DDC recording and replay over UDP with the PRI timing', @test_ddc_replay};

@@ -14,9 +14,10 @@ PRI. Read it before accepting the next PRI or destroying the processor. Raw DDC
 logging can retain all received channels and samples.
 
 UDP reassembly, recording and replay, board commands and readback, and the Qt
-interface use their existing formats. The configuration files still carry the
-DBF, filter, Doppler and CFAR parameters for compatibility. Display and logging
-selections cannot enable signal processing.
+interface use their existing formats. The receiver starts with the named `cfg`
+structure compiled from [config/radar_config.h](config/radar_config.h). Its
+default geometry has 24 receive elements and 20 configured DBF beams. The
+header also contains the filter, Doppler, CFAR and tracking parameters.
 
 ## Build
 
@@ -31,7 +32,7 @@ are then inflated by zlib; without it a built-in inflate reads them).
 Execution, Deployment > CMake*, add a Release profile). Without it the code
 is not optimised and runs about 10 times slower. Run configurations are
 created for `radar_receiver` and the tests. Set the program arguments in the
-run configuration, for example `--config ../config/radar_config.bin --ppi`.
+run configuration, for example `--ppi`.
 If CMake does not find Qt, add `-DCMAKE_PREFIX_PATH=<Qt>/lib/cmake` (for
 example `~/Qt/6.7.2/gcc_64/lib/cmake` of the Qt installer) to the CMake
 options.
@@ -62,34 +63,39 @@ CMake finds the Qt of the distribution. The serial port is opened as
 ```matlab
 cfg = radar_config;                       % the same cfg for both programs
 cfg.udp.enable = true;                    % stream the DDC output
-export_receiver_config(cfg);              % -> radar_receiver_linux/config/radar_config.bin
+export_receiver_config(cfg);              % writes radar_receiver_linux/config/radar_config.h
 ```
 
 ```sh
-radar_receiver_linux/build/radar_receiver --config radar_receiver_linux/config/radar_config.bin --ppi
+cmake --build radar_receiver_linux/build --target radar_receiver
+radar_receiver_linux/build/radar_receiver --ppi
 ```
 
-Then run `run_radar_sim(cfg)` in MATLAB. Export the configuration again when
-changing the input layout. The simulator can continue running its full signal
+Then run `run_radar_sim(cfg)` in MATLAB. When changing the input layout,
+regenerate the header and rebuild the receiver. The simulator can continue running its full signal
 chain while the Linux receiver captures the DDC stream.
 
 ## Configuration without MATLAB (`radar_export_config`)
 
-`radar_export_config` (`tools/export_config.c`) writes the receiver
-configuration from `radar_config.m` itself, without MATLAB: the same file,
-the same records and values as `export_receiver_config.m` (within rounding,
-1e-14; test `export_config`). In CLion it is a
-run configuration of its own, **radar_export_config** (CLion makes one for
-every program of `CMakeLists.txt`): choose it and press *Run*. Without
-arguments it reads `../radar_config.m` of this project and writes
-`config/radar_config.bin` of this project, whatever the working directory,
-then start `radar_receiver` as usual. Options (*Program arguments* of the run
-configuration, or the command line):
+The **radar_export_config** CLion target reads `radar_config.m` and writes
+`config/radar_config.h` in the Linux project. It runs independently of the
+receiver executable. Rebuild **radar_receiver** after editing or regenerating
+the header. The executable can start from any working directory.
+
+Set `cfg.ant.nElements` and `cfg.ant.nBeams` in `radar_config.m` before
+export so that channel lists, weights and beam axes are generated together.
+Each export replaces the previous header, including any manual edits. The exported fields
+`cfg.nCh` and `cfg.nBeams` give the resulting dimensions. The receiver copies
+the compiled settings into its runtime configuration at startup.
+
+For a runtime override, export a legacy profile explicitly, for example
+`radar_export_config --out profile.bin`, then start the receiver with
+`--config profile.bin`.
 
 | Option | Meaning |
 |---|---|
 | `--config-m FILE` | the MATLAB configuration (default `../radar_config.m` of the project) |
-| `--out FILE` | the receiver configuration (default `config/radar_config.bin` of the project) |
+| `--out FILE` | output path (default `config/radar_config.h`, or give a `.bin` path for a legacy profile) |
 | `--set STATEMENT` | a MATLAB assignment run after the file, as a change of `cfg` before `export_receiver_config(cfg)` in MATLAB; repeatable, e.g. `--set "cfg.prf.mode = 'staggered';" --set "cfg.cfar.method = 'range';"` |
 | `--quiet` | print only errors |
 
@@ -209,7 +215,7 @@ profiles, video, range-Doppler maps, detections, plots or tracks.
 
 | Option | Meaning |
 |---|---|
-| `--config FILE` | configuration from `export_receiver_config.m` (default `config/radar_config.bin`) |
+| `--config FILE` | optional binary profile overriding the settings compiled from `config/radar_config.h` |
 | `--port N` | UDP port of the DDC stream (default 50000) |
 | `--format rddc\|vbdr` | packet format of the DDC stream (default: `cfg.udp.format` of the configuration; `vbdr`: the VBDR board, see below) |
 | `--config-m FILE`, `--config-set STMT`, `--no-board` | the Radar Settings of the PPI (see Radar Settings below) |
@@ -264,7 +270,7 @@ is full is dropped and counted. File replay waits for queue space. The
 receiver validates the incoming channel count, sample count, rates and
 configured receive intervals. Use the same input layout for sender and receiver.
 
-At the full rate of the default radar (48 channels, about 1400 DDC samples
+For a 48-channel configuration (about 1400 DDC samples
 per PRI and 1000 PRIs/s), the stream is 340 MB/s (2.7 Gbit/s). It needs
 10 Gbit Ethernet, and the socket receive buffer should be large. The
 receiver asks for 32 MB; on Linux, allow it with
@@ -309,9 +315,9 @@ board and only warns when they differ (nothing is written).
 | `--config-set STMT` | a MATLAB assignment run after it (repeatable): the `--set` statements the configuration file was exported with |
 | `--no-board` | no Radar Settings, no commands to the board |
 
-The settings of the modes come from `radar_config.m`, not from the
-configuration file: keep both in step (export the configuration again after
-a change of the mode files).
+The Radar Settings panel reads the available modes from `radar_config.m`.
+After editing the mode files, export the header and rebuild to update the
+startup profile. The receiver applies board mode changes in memory.
 
 ## Outputs
 

@@ -26,6 +26,9 @@ ok = true;
 
 %% 1) CNR of uniform land
 cfg = lfm_mode_config();
+% Reference geometry used for this scenario's expected detections.
+cfg.ant.nElements = 48;
+cfg.ant.nBeams = 21;
 cfg.console.enable = false;  cfg.display.enable = false;  cfg.io.saveRaw = false;
 c1 = cfg;
 c1.ant.nElements = 1;  c1.rx.stc.enable = false;  c1.clutter.terrain = 'uniform';

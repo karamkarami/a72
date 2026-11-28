@@ -166,6 +166,12 @@ static void test_extractor_random(void)
 /* False alarm probability of the CFAR threshold (the inverse of cfar_alpha.m):
  * CA, GO, SO and OS against their single-look closed forms (as test_cfar.m),
  * and the threshold of the configuration. */
+static int load_test_config(const char *path, RadarConfig *cfg, char *err, size_t errLen)
+{
+    if (strcmp(path, "--embedded") == 0) return radar_config_load_default(cfg, err, errLen);
+    return radar_config_load(path, cfg, err, errLen);
+}
+
 static void test_cfar_pfa(const char *configPath)
 {
     RadarConfig c;
@@ -206,7 +212,7 @@ static void test_cfar_pfa(const char *configPath)
     /* the configuration: alpha was designed for cfg.cfar.pfa = 1e-8 with nLooks looks */
     RadarConfig cfg;
     char err[256];
-    if (radar_config_load(configPath, &cfg, err, sizeof err) != 0) return;
+    if (load_test_config(configPath, &cfg, err, sizeof err) != 0) return;
     if (cfg.nLooks > 0) {
         const double pfa = cfar_pfa(&cfg, cfg.alpha);
         printf("CFAR %s: alpha %.3f (%.2f dB), %d training cells, %.2f looks -> Pfa %.3e\n", cfar_type_name(cfg.cfarType),
@@ -327,7 +333,7 @@ static void test_capture(const char *path)
 {
     RadarConfig cfg;
     char err[256];
-    if (radar_config_load(path, &cfg, err, sizeof err) != 0) {
+    if (load_test_config(path, &cfg, err, sizeof err) != 0) {
         CHECK(0, "configuration %s: %s", path, err);
         return;
     }

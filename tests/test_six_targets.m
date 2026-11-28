@@ -25,6 +25,9 @@ addpath(root, fullfile(root, 'src'));
 
 %% Configuration
 cfg = lfm_mode_config();
+% Reference geometry used for this scenario's expected detections.
+cfg.ant.nElements = 48;
+cfg.ant.nBeams = 21;
 cfg.prf.mode       = prfMode;
 cfg.clutter.enable = clutterOn;
 cfg.rx.maxRange_m  = 50e3;                       % targets are within 50 km

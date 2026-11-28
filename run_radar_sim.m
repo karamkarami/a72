@@ -7,14 +7,14 @@ function results = run_radar_sim(cfg)
 %   Processing chain of every PRI (a short and then a long sub-pulse):
 %     1. Signal generation : radar equation per target (Swerling 1), clutter, Tx
 %                            leakage and thermal noise on the 30 MHz IF, receiver
-%                            gain, 48 elements, fs = 120 MHz, 16-bit ADC (12.7 ENOB)
+%                            gain, 24 elements by default, fs = 120 MHz, 16-bit ADC (12.7 ENOB)
 %     2. Recording         : raw ADC data of every PRI -> <rawFolder>/pulse_<n>.mat
 %                            (optional, cfg.io.saveRaw)
 %     3. DDC               : I/Q mixer (cos / -sin 30 MHz), two fixed-point filter
 %                            stages with decimation 10 and 6 (valid convolutions),
 %                            signed 16-bit I/Q output (optional recording to
 %                            <ddcFolder>/ddc_<n>.mat, cfg.io.saveDdc, and UDP streaming)
-%     4. DBF               : 48 elements -> 21 elevation beams (off for 1 element)
+%     4. DBF               : 24 elements -> 20 elevation beams by default (off for 1 element)
 %     5. Matched filter    : per beam (valid convolution, Taylor window for LFM)
 %     6. CPI buffers       : circular buffers holding the pulses of one CPI (the
 %                            time a target stays in the 3 dB azimuth beam)

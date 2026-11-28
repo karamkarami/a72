@@ -14,9 +14,9 @@ function ok = test_processing_options()
 %      +250 m/s (beyond the +-112 m/s span of the de-interleaved rows) peaks in its own
 %      velocity bin, with the de-interleaving it is folded, and zero velocity is the notch
 %      bin (none when the grid does not hold it)
-%   4) cfg.rx.nChannelsUsedDbf: elements 1:4 of 48: a DBF matrix of 4 columns, unit noise
-%      gain per beam; elements [3 10 17 40]: the columns of these elements; one element: DBF
-%      off (one beam); 0, 49 or a repeated number stop with a message; the old
+%   4) cfg.rx.nChannelsUsedDbf: elements 1:4 of 24: a DBF matrix of 4 columns, unit noise
+%      gain per beam; elements [3 10 17 24]: the columns of these elements; one element: DBF
+%      off (one beam); 0, 25 or a repeated number stop with a message; the old
 %      cfg.rx.nChannelsUsed stops with a message; cfg.rx.nChannelsUsedSlc: an element of
 %      both lists, SLC without auxiliary elements stop with a message
 root = fileparts(fileparts(mfilename('fullpath')));
@@ -116,20 +116,22 @@ ok = check(s2.dop.zeroBin == 0 && s2.dop.nfft == 95 && abs(max(s2.dop.v_mps) - 4
 %% 4) elements used (DBF and SLC)
 c = radar_config();
 full = setup_radar(c);
+ok = check(c.ant.nElements == 24 && c.ant.nBeams == 20 && full.nCh == 24 && full.nBeams == 20 && ...
+           isequal(size(full.dbf.W), [20 24]), 'default geometry: 24 elements and 20 DBF beams') && ok;
 c.rx.nChannelsUsedDbf = 1:4;
 s = setup_radar(c);
 ok = check(s.dbf.enabled && isequal(size(s.dbf.W), [s.nBeams 4]) && max(abs(sum(abs(s.dbf.W).^2, 2) - 1)) < 1e-12 && ...
-           s.nCh == 48, 'nChannelsUsedDbf = 1:4: DBF of the first 4 elements, unit noise gain') && ok;
-el = [3 10 17 40];
+           s.nCh == 24, 'nChannelsUsedDbf = 1:4: DBF of the first 4 elements, unit noise gain') && ok;
+el = [3 10 17 24];
 c.rx.nChannelsUsedDbf = el;
 s = setup_radar(c);
 Wr = full.dbf.W(:, el);  Wr = Wr ./ sqrt(sum(abs(Wr).^2, 2));
 ok = check(max(abs(s.dbf.W(:) - Wr(:))) < 1e-12 && isequal(s.chDbf, el), ...
-           'nChannelsUsedDbf = [3 10 17 40]: the columns of these elements, unit noise gain') && ok;
+           'nChannelsUsedDbf = [3 10 17 24]: the columns of these elements, unit noise gain') && ok;
 c.rx.nChannelsUsedDbf = 5;
 s = setup_radar(c);
 ok = check(~s.dbf.enabled && s.nBeams == 1 && isequal(s.chDbf, 5), 'nChannelsUsedDbf = 5: no DBF, one beam (element 5)') && ok;
-for bad = {0, 49, [2 2 3], 1.5}
+for bad = {0, 25, [2 2 3], 1.5}
     c.rx.nChannelsUsedDbf = bad{1};
     ok = check(contains_text(error_of(@() setup_radar(c)), 'nChannelsUsedDbf'), ...
                sprintf('nChannelsUsedDbf = %s refused', mat2str(bad{1}))) && ok;
@@ -138,12 +140,35 @@ c = radar_config();  c.rx.nChannelsUsed = 4;
 ok = check(contains_text(error_of(@() setup_radar(c)), 'was replaced'), 'the old cfg.rx.nChannelsUsed refused') && ok;
 c = radar_config();  c.rx.nChannelsUsedSlc = [1 2];
 ok = check(contains_text(error_of(@() setup_radar(c)), 'in common'), 'SLC elements also in the DBF (all) refused') && ok;
-c.rx.nChannelsUsedDbf = 3:48;  c.slc.enable = true;
+c.rx.nChannelsUsedDbf = 3:24;  c.slc.enable = true;
 s = setup_radar(c);
-ok = check(s.slc.enable && isequal(s.slc.ch, [1 2]) && s.dbf.enabled && size(s.dbf.W, 2) == 46, ...
-           'DBF 3:48, SLC [1 2]') && ok;
+ok = check(s.slc.enable && isequal(s.slc.ch, [1 2]) && s.dbf.enabled && size(s.dbf.W, 2) == 22, ...
+           'DBF 3:24, SLC [1 2]') && ok;
 c.rx.nChannelsUsedSlc = [];
 ok = check(contains_text(error_of(@() setup_radar(c)), 'needs the auxiliary'), 'SLC on without auxiliary elements refused') && ok;
+% A marked, generated file is upgraded when the beam count is missing;
+% a user-supplied matrix with the same dimensions keeps its own elevations.
+c = radar_config();
+c.files.dbf = [tempname() '.mat'];
+c.ant.nElements = 48;
+c.ant.nBeams = 21;
+make_input_files(c, 'dbf');
+cleanDbf = onCleanup(@() delete(c.files.dbf)); %#ok<NASGU>
+legacy = load(c.files.dbf);
+legacy.madeFor = rmfield(legacy.madeFor, 'nBeams');
+save(c.files.dbf, '-struct', 'legacy', '-v7');
+c.ant.nBeams = 20;
+s = setup_radar(c);
+updated = load(c.files.dbf);
+ok = check(isequal(size(s.dbf.W), [20 48]) && updated.madeFor.nBeams == 20, ...
+           'older generated MAT file regenerated for configured geometry') && ok;
+custom = rmfield(legacy, 'madeFor');
+save(c.files.dbf, '-struct', 'custom', '-v7');
+s = setup_radar(c);
+saved = load(c.files.dbf);
+ok = check(isequal(size(s.dbf.W), [21 48]) && isequal(s.dbf.W, custom.W) && ...
+           isequal(s.dbf.beamEl_deg, custom.beamEl_deg(:)) && isequal(saved, custom), ...
+           'legacy custom 21-by-48 matrix and elevations preserved') && ok;
 fprintf('Processing options (windows, NUFFT, elements used): %s\n', ternary(ok, 'PASS', 'FAIL'));
 end
 

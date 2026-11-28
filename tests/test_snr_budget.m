@@ -10,7 +10,7 @@ function ok = test_snr_budget(prfMode, pulseName, waveType, nElements, ddcRate_H
 %   The SNR measured after the ADC, DDC, DBF, matched filter, MTI and Doppler
 %   blocks is compared with snr_budget.m. prfMode is 'fixed' or 'staggered',
 %   waveType is 'lfm' (default) or 'phasecode', nElements is the number of
-%   receive elements (default 48; 1 = no beamforming), ddcRate_Hz the DDC
+%   receive elements (default of radar_config; 1 = no beamforming), ddcRate_Hz the DDC
 %   output rate (default 2e6; 4e6 = the 4 MHz stage 2), compression the
 %   pulse compression filter of a phase code ('matched' (default) or
 %   'mismatch').
@@ -18,7 +18,6 @@ function ok = test_snr_budget(prfMode, pulseName, waveType, nElements, ddcRate_H
 if nargin < 1, prfMode = 'fixed'; end
 if nargin < 2, pulseName = 'long'; end
 if nargin < 3, waveType = 'lfm'; end
-if nargin < 4, nElements = 48; end
 if nargin < 5, ddcRate_Hz = 2e6; end
 if nargin < 6, compression = 'matched'; end
 root = fileparts(fileparts(mfilename('fullpath')));
@@ -28,7 +27,9 @@ rng(7);
 cfg = lfm_mode_config();
 cfg.prf.mode = prfMode;
 cfg.wave.(pulseName).type = waveType;
+if nargin < 4 || isempty(nElements), nElements = cfg.ant.nElements; end
 cfg.ant.nElements = nElements;
+if nElements == 48, cfg.ant.nBeams = 21; end
 cfg.ddc.outputRate_Hz = ddcRate_Hz;
 cfg.wave.(pulseName).compression = compression;
 cfg.rx.maxRange_m = 50e3;

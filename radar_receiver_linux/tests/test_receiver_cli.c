@@ -77,12 +77,21 @@ static int remove_entry(const char *path, const struct stat *st, int kind, struc
 
 int main(int argc, char **argv)
 {
-    CHECK(argc == 3);  /* CTest passes absolute executable and configuration paths. */
+    CHECK(argc == 2 || argc == 3);  /* CTest passes absolute paths. */
+    const int embedded = argc == 2;
+    const char *source = embedded ? "config/radar_config.h (embedded)" : argv[2];
     char dir[] = "receiver-cli-XXXXXX", err[256], path[128];
     RadarConfig cfg;
-    CHECK(radar_config_load(argv[2], &cfg, err, sizeof err) == 0);
+    if (embedded) {
+        CHECK(radar_config_load_default(&cfg, err, sizeof err) == 0);
+        CHECK(cfg.nCh == 24 && cfg.nChUsed == 24 && cfg.nBeams == 20);
+    } else {
+        CHECK(radar_config_load(argv[2], &cfg, err, sizeof err) == 0);
+    }
     CHECK(mkdtemp(dir) && chdir(dir) == 0);
     fprintf(stderr, "CLI test output in %s/\n", dir);
+    /* Hard-link the executable alone into the empty working directory. */
+    CHECK(link(argv[1], "receiver") == 0);
     DdcPri sent = {0}, received = {0};
     write_capture(&cfg, &sent);
 
@@ -90,11 +99,11 @@ int main(int argc, char **argv)
     CHECK(child >= 0);
     if (child == 0) {
         if (!freopen("receiver.log", "w", stderr)) _exit(1);
-        execl(argv[1], argv[1], "--config", argv[2], "--format", "rddc", "--no-board",
-              "--replay", "capture.rec", "--threads", "1", "--update-every", "1",
-              "--log-dir", ".", "--log-name", "run", "--log-blocks", "ddc,mf",
-              "--plots-csv", "plots.csv", "--detections-csv", "detections.csv",
-              "--tracks-csv", "tracks.csv", (char *)NULL);
+        char *args[] = {"./receiver", "--format", "rddc", "--no-board", "--replay", "capture.rec",
+                        "--threads", "1", "--update-every", "1", "--log-dir", ".", "--log-name", "run",
+                        "--log-blocks", "ddc,mf", "--plots-csv", "plots.csv", "--detections-csv", "detections.csv",
+                        "--tracks-csv", "tracks.csv", embedded ? NULL : "--config", argv[2], NULL};
+        execv(args[0], args);
         perror("exec receiver");
         _exit(1);
     }
@@ -103,12 +112,17 @@ int main(int argc, char **argv)
 
     FILE *log = fopen("receiver.log", "r");
     CHECK(log);
-    int pris = -1, updates = -1;
+    int pris = -1, updates = -1, foundSource = 0;
     char line[1024];
-    while (fgets(line, sizeof line, log))
-        if (sscanf(line, "PRIs processed: %d (%d CPI updates)", &pris, &updates) == 2) break;
+    while (fgets(line, sizeof line, log)) {
+        if (strncmp(line, "Configuration: ", 15) == 0) {
+            line[strcspn(line, "\r\n")] = '\0';
+            foundSource = strcmp(line + 15, source) == 0;
+        }
+        sscanf(line, "PRIs processed: %d (%d CPI updates)", &pris, &updates);
+    }
     fclose(log);
-    CHECK(pris == cfg.cpiLength && updates > 0);
+    CHECK(foundSource && pris == cfg.cpiLength && updates > 0);
 
     snprintf(path, sizeof path, "run/ddc/ddc_%07u.mat", (unsigned)sent.pulseNumber);
     CHECK(ddc_load(path, &received, err, sizeof err) == 0);
@@ -127,6 +141,11 @@ int main(int argc, char **argv)
     const MatVar *config = mat_get(&parameters, "params");
     const MatVar *interval = mat_field(mat_field(config, "slowTime"), "updateEvery");
     CHECK(interval && interval->numel == 1 && interval->re && interval->re[0] == 1);
+    if (embedded) {
+        const MatVar *antenna = mat_field(config, "antenna");
+        const MatVar *weights = mat_field(antenna, "W");
+        CHECK(weights && weights->rows == 20 && weights->cols == 24);
+    }
     mat_free(&parameters);
     ddc_free(&sent);
     ddc_free(&received);

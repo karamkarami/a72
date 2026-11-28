@@ -47,6 +47,7 @@ endif()
 # ---------------------------------------------------------------------------
 add_library(radar_core STATIC
     src/config.c
+    src/config_default.c
     src/cfar_settings.c
     src/extractor.c
     src/tracker.c
@@ -164,7 +165,7 @@ target_link_libraries(radar_stream_send PRIVATE radar_core radar_ddc_files)
 
 # The receiver configuration from radar_config.m without MATLAB (the same file as
 # export_receiver_config.m): a run configuration "radar_export_config" in CLion.
-# Without arguments it reads ../radar_config.m and writes config/radar_config.bin
+# Without arguments it reads ../radar_config.m and writes config/radar_config.h
 # of this project; see --help (--config-m, --out, --set "cfg.x = ...;").
 add_executable(radar_export_config tools/export_config.c tools/mfile.c)
 target_link_libraries(radar_export_config PRIVATE radar_ddc_files)
@@ -237,7 +238,7 @@ if(RADAR_BUILD_TESTS)
 
     add_executable(test_core tests/test_core.c)
     target_link_libraries(test_core PRIVATE radar_core)
-    add_test(NAME core COMMAND test_core ${CMAKE_CURRENT_SOURCE_DIR}/config/radar_config.bin)
+    add_test(NAME core COMMAND test_core --embedded)
     # Capture accepts the existing phase-coded and single-channel configurations.
     add_test(NAME core_phasecode COMMAND test_core ${CMAKE_CURRENT_SOURCE_DIR}/config/radar_config_phasecode.bin)
     add_test(NAME core_1ch COMMAND test_core ${CMAKE_CURRENT_SOURCE_DIR}/config/radar_config_1ch.bin)
@@ -246,7 +247,7 @@ if(RADAR_BUILD_TESTS)
 
     add_executable(test_tracker tests/test_tracker.c)
     target_link_libraries(test_tracker PRIVATE radar_core)
-    add_test(NAME tracker COMMAND test_tracker ${CMAKE_CURRENT_SOURCE_DIR}/config/radar_config.bin)
+    add_test(NAME tracker COMMAND test_tracker ${CMAKE_CURRENT_BINARY_DIR}/radar_config_exported.bin)
 
     add_executable(test_ddc_files tests/test_ddc_files.c)
     target_link_libraries(test_ddc_files PRIVATE radar_core radar_ddc_files)
@@ -270,12 +271,13 @@ if(RADAR_BUILD_TESTS)
              --out ${CMAKE_CURRENT_BINARY_DIR}/radar_config_exported.bin)
     add_test(NAME core_exported COMMAND test_core ${CMAKE_CURRENT_BINARY_DIR}/radar_config_exported.bin)
     set_tests_properties(export_config PROPERTIES FIXTURES_SETUP exported_config)
-    set_tests_properties(core_exported PROPERTIES FIXTURES_REQUIRED exported_config)
+    set_tests_properties(core_exported tracker PROPERTIES FIXTURES_REQUIRED exported_config)
     # options of radar_config.m exported and loaded by the capture receiver: one sub-pulse off, the sub-pulses on their
     # own carriers with the clutter filter up to 50 km and a CPI of 96 pulses, the TOMHT tracker,
     # the scan-to-scan PRF, radar mode 1, radar mode 7 with only the long pulse, radar mode 2 (short pulse sent at
     # 11 us, receive windows set in the PRI), the Blackman Doppler window and "agility": stagger pair 3,
     # phase codes 2 / 4 and a manual DDC record (1800 samples from 0 us)
+    set(test_channels "cfg.rx.nChannelsUsedDbf = [8 4 7 2];")
     foreach(variant IN ITEMS short_off long_off carriers tomht scan2scan lfm_mode mode7 mode2 blackman agility slc
                              ce nufft channels windows)
         if(variant STREQUAL "short_off")
@@ -305,10 +307,10 @@ if(RADAR_BUILD_TESTS)
             set(stmt "cfg.prf.mode = 'staggered'; cfg.proc.staggerDoppler = 'nufft'; cfg.proc.nufft.window = 'chebyshev';")
         elseif(variant STREQUAL "channels")
             # Four nonconsecutive DBF elements in a nonascending capture order.
-            set(stmt "cfg.rx.nChannelsUsedDbf = [8 4 7 2];")
+            set(stmt "${test_channels}")
         elseif(variant STREQUAL "slc")
-            # DBF of the elements 1 ... 44, sidelobe canceller with the elements 45 ... 48
-            set(stmt "cfg.rx.nChannelsUsedDbf = 1:44; cfg.rx.nChannelsUsedSlc = 45:48; cfg.slc.enable = true;")
+            # DBF and auxiliary channels partition the default 24 elements.
+            set(stmt "cfg.rx.nChannelsUsedDbf = 1:20; cfg.rx.nChannelsUsedSlc = 21:24; cfg.slc.enable = true;")
         elseif(variant STREQUAL "windows")
             # LFM mode with a Kaiser range window and a Taylor Doppler window
             set(stmt "cfg.modes.active = 1; cfg = apply_radar_mode(cfg); cfg.proc.rangeWindow = 'kaiser'; cfg.proc.dopplerWindow = 'taylor';")
@@ -324,13 +326,27 @@ if(RADAR_BUILD_TESTS)
         set_tests_properties(export_${variant} PROPERTIES FIXTURES_SETUP exported_${variant})
         set_tests_properties(core_${variant} PROPERTIES FIXTURES_REQUIRED exported_${variant})
     endforeach()
+    # Compile an independently exported header, then compare its named fields
+    # and decoded channel mapping with the binary export of the same settings.
+    set(channel_header "${CMAKE_CURRENT_BINARY_DIR}/test_channels.h")
+    file(GLOB config_inputs CONFIGURE_DEPENDS
+         "${CMAKE_CURRENT_SOURCE_DIR}/../modes/*.m" "${CMAKE_CURRENT_SOURCE_DIR}/../inputs/*.mat")
+    add_custom_command(OUTPUT "${channel_header}"
+        COMMAND radar_export_config --quiet --set "${test_channels}" --out "${channel_header}"
+        DEPENDS radar_export_config "${CMAKE_CURRENT_SOURCE_DIR}/../radar_config.m" ${config_inputs}
+        VERBATIM)
+    add_executable(test_config_header tests/test_config_header.c src/config_default.c "${channel_header}")
+    target_compile_definitions(test_config_header PRIVATE RADAR_CONFIG_HEADER="${channel_header}")
+    target_link_libraries(test_config_header PRIVATE radar_core)
+    add_test(NAME exported_header COMMAND test_config_header ${CMAKE_CURRENT_BINARY_DIR}/radar_config_channels.bin)
+    set_tests_properties(exported_header PROPERTIES FIXTURES_REQUIRED exported_channels)
     add_test(NAME tracker_tomht COMMAND test_tracker ${CMAKE_CURRENT_BINARY_DIR}/radar_config_tomht.bin)
     set_tests_properties(tracker_tomht PROPERTIES FIXTURES_REQUIRED exported_tomht)
     # radar_generate_ddc: a few PRIs of the default configuration (targets, terrain clutter,
     # noise), read back as DDC files
     add_test(NAME generate_ddc COMMAND radar_generate_ddc --quiet --no-raw --max-pulses 4
              --out ${CMAKE_CURRENT_BINARY_DIR}/generated_ddc --set "cfg.sim.sectors_deg = [42 43];")
-    add_test(NAME generated_ddc_files COMMAND test_ddc_files ${CMAKE_CURRENT_BINARY_DIR}/generated_ddc 48)
+    add_test(NAME generated_ddc_files COMMAND test_ddc_files ${CMAKE_CURRENT_BINARY_DIR}/generated_ddc 24)
     set_tests_properties(generate_ddc PROPERTIES FIXTURES_SETUP generated_ddc)
     set_tests_properties(generated_ddc_files PROPERTIES FIXTURES_REQUIRED generated_ddc)
 
@@ -350,6 +366,7 @@ if(RADAR_BUILD_TESTS)
     if(NOT WIN32)
         add_executable(test_receiver_cli tests/test_receiver_cli.c)
         target_link_libraries(test_receiver_cli PRIVATE radar_core radar_ddc_files)
+        add_test(NAME receiver_embedded COMMAND test_receiver_cli $<TARGET_FILE:radar_receiver>)
         add_test(NAME receiver_cli COMMAND test_receiver_cli $<TARGET_FILE:radar_receiver>
                  ${CMAKE_CURRENT_SOURCE_DIR}/config/radar_config_1ch.bin)
 

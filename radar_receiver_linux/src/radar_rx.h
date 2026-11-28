@@ -92,7 +92,7 @@ typedef struct {
     double  trackVrSpan, trackVrSpanPulse[N_PULSES];
 } PrfProfile;
 
-typedef struct {
+typedef struct RadarConfig {
     /* antenna and beamforming */
     int     nCh;           /* receive elements: channels of the DDC output (cfg.ant.nElements) */
     int     nChUsed;       /* DBF elements (cfg.rx.nChannelsUsedDbf; optional in the file: nCh)      */
@@ -261,7 +261,9 @@ typedef struct {
     int     mfMethod;
 } RadarConfig;
 
-/* Loads the file written by export_receiver_config.m. Returns 0 on success. */
+/* Loads the compiled configuration, or an explicit legacy RADRXCFG version 2
+ * binary. Both initialise an independently owned configuration and return 0 on success. */
+int  radar_config_load_default(RadarConfig *cfg, char *err, size_t errLen);
 int  radar_config_load(const char *path, RadarConfig *cfg, char *err, size_t errLen);
 void radar_config_free(RadarConfig *cfg);
 /* Scan-to-scan PRF: puts the slow-time settings of PRF k (0-based) into cfg. Returns 1 when

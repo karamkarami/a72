@@ -42,7 +42,8 @@ cfg.fc            = 170e6; % center frequency [Hz] (VHF; wavelength 1.76 m)
 cfg.fcMin_Hz      = 150e6; % carrier range of the VBDR board [Hz]: the commands F1 (short pulse) and F2
 cfg.fcMax_Hz      = 200e6; % (long pulse) set the carrier fcMin_Hz + 0 ... 255 MHz in steps of 1 MHz;
                            % with cfg.udp.format = 'vbdr' the carriers of the modes must be whole MHz in this range
-cfg.ant.nElements = 48;   % receive elements in elevation (1 = single antenna, beamforming disabled)
+cfg.ant.nElements = 24;   % receive elements in elevation (1 = single antenna, beamforming disabled)
+cfg.ant.nBeams    = 20;   % rows in the generated DBF matrix; a custom matrix supplies its own beams
 cfg.rx.nChannelsUsedDbf = [];  % elements (numbers 1 ... cfg.ant.nElements) the DBF combines into the beams
                                % ([] = all; one element = no DBF, a single beam). The DBF uses the columns of
                                % its matrix of these elements, every beam scaled to unit noise gain again (a
@@ -356,7 +357,7 @@ cfg.display.rdLowerPlot       = 'spectrum'; % range-Doppler tab, the plot below 
                                           % spectrum of a range bin) or 'range' (range profile of a Doppler
                                           % bin); also in the panel (C receiver: --ppi-rd-plot)
 cfg.display.rdRate_Hz         = 10;       % range-Doppler tab: maps handed to the display per second (C
-                                          % receiver, radar_config.bin; MATLAB: at most once per PPI
+                                          % receiver setting in config/radar_config.h; MATLAB: at most once per PPI
                                           % refresh). The display redraws at most 25 times a second
 cfg.display.maxDetections     = 100000;   % CFAR detections kept for the PPI (the newest)
 cfg.display.showTracks        = true;     % draw the tracks (hollow triangles; also a checkbox in the panel)
