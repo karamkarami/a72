@@ -12,22 +12,8 @@
  *                                           nCh]) and hdr, the format of the simulator's DDC files
  *                                           (save_ddc_file.m): the receiver can process them again
  *                                           (radar_stream_send <log>/ddc, replay_ddc_udp.m)
- *   <folder>/<name>/dbf/dbf_<n>.mat        the beamformer output of every sub-pulse: short, long
- *                                           (complex single [nBeams x nSamples]: the pulse
- *                                           compression input, zero outside the receive window),
- *                                           shortFirstSample, longFirstSample (1-based DDC sample of
- *                                           column 1), hdr
- *   <folder>/<name>/slc/slc_<n>.mat        the sidelobe canceller output (only with the SLC): as the
- *                                           DBF output (short, long, shortFirstSample, longFirstSample)
- *   <folder>/<name>/mf/mf_<n>.mat          the pulse compression output: short, long (complex single
- *                                           [nBeams x nRange]), shortRange_m, longRange_m, hdr (as
- *                                           cfg.io.saveMf of the simulator)
- *   <folder>/<name>/doppler/doppler_<n>.mat the range-Doppler maps of the CPI updates of the PRI:
- *                                           short, long (single [nBeams x nRange x nfft], after the
- *                                           noise-gain equalisation), f_Hz, shortV_mps, longV_mps,
- *                                           shortRange_m, longRange_m, hdr (as cfg.io.saveDoppler)
- *   <folder>/<name>/detection/detection_<n>.mat  the CFAR detections after the pruning (dets) and the
- *                                           plots closed in the PRI (plots), one row each, columns
+ *   <folder>/<name>/detection/detection_<n>.mat  the empty detections (dets) and
+ *                                           plots of this PRI (plots), columns
  *                                           in 'columns', hdr
  *
  * <n> is the pulse number (7 digits). The processing thread only copies the
@@ -65,12 +51,6 @@
 
 #define LOG_QUEUE_BYTES ((size_t)1024 * 1024 * 1024)    /* largest backlog of the writer */
 
-typedef struct {
-    int    have;
-    int    nBeams, n, first;            /* DBF: nSamples, first; MF: nRange */
-    float *re, *im;                     /* row-major [nBeams][n] as the processor holds them */
-} CBlock;
-
 typedef struct Job {
     uint32_t pulseNumber, scanNumber;
     uint16_t staggerIndex;
@@ -80,11 +60,6 @@ typedef struct Job {
     /* DDC */
     int      nSamples, nCh;
     int16_t *iq;
-    /* DBF, MF of both sub-pulses */
-    CBlock   dbf[N_PULSES], mf[N_PULSES], slc[N_PULSES];
-    /* Doppler maps [nfft][nBeams][nRange] */
-    int      haveDop[N_PULSES], dopNfft[N_PULSES], dopBeams[N_PULSES], dopRange[N_PULSES];
-    float   *dop[N_PULSES];
     /* detections and plots: rows of LOG_COLS doubles */
     double  *dets, *plots;
     int      nDets, capDets, nPlots, capPlots;
@@ -97,14 +72,12 @@ typedef struct Job {
 struct Logger {
     char     dir[1024];
     int      mask;
-    const RadarConfig *cfg;
     Job     *cur, *held;                /* the PRI being filled, the previous one (pri_s) */
     double   lastPri_s;
     /* queue of the writer */
     Job     *head, *tail;
     size_t   queuedBytes;
     int      stop;
-    int      writing;                   /* the writer is writing a job (not under lock)   */
     Mutex    lock;
     Cond     notEmpty;
 #ifdef _WIN32
@@ -123,10 +96,6 @@ static void job_free(Job *j)
 {
     if (!j) return;
     free(j->iq);
-    for (int i = 0; i < N_PULSES; i++) {
-        free(j->dbf[i].re); free(j->dbf[i].im); free(j->mf[i].re); free(j->mf[i].im); free(j->dop[i]);
-        free(j->slc[i].re); free(j->slc[i].im);
-    }
     free(j->dets);
     free(j->plots);
     free(j);
@@ -148,28 +117,21 @@ static void write_hdr(MatWriter *w, const Job *j)
     mat_write_struct(w, "hdr", 10, names, v, n);
 }
 
-static const char *const g_pulseName[N_PULSES] = { "short", "long" };
-
-/* [nBeams][n] row-major -> MATLAB [nBeams x n] (column-major) */
-static void to_matlab(const float *src, int nB, int n, float *dst)
-{
-    for (int b = 0; b < nB; b++)
-        for (int k = 0; k < n; k++) dst[b + (size_t)nB * k] = src[(size_t)b * n + k];
-}
-
 static int finish(Logger *L, MatWriter *w, const char *path)
 {
     if (!w) {
         mutex_lock(&L->lock);
         L->errors++;
-        snprintf(L->lastError, sizeof L->lastError, "cannot create %s", path);
+        snprintf(L->lastError, sizeof L->lastError, "cannot create %.*s",
+                 (int)(sizeof L->lastError - sizeof "cannot create "), path);
         mutex_unlock(&L->lock);
         return 0;
     }
     if (mat_write_close(w) != 0) {
         mutex_lock(&L->lock);
         L->errors++;
-        snprintf(L->lastError, sizeof L->lastError, "cannot write %s (disk full?)", path);
+        snprintf(L->lastError, sizeof L->lastError, "cannot write %.*s (disk full?)",
+                 (int)(sizeof L->lastError - sizeof "cannot write  (disk full?)"), path);
         mutex_unlock(&L->lock);
         return 0;
     }
@@ -178,7 +140,6 @@ static int finish(Logger *L, MatWriter *w, const char *path)
 
 static void write_job(Logger *L, const Job *j)
 {
-    const RadarConfig *cfg = L->cfg;
     char path[1200];
     int files = 0;
     if ((j->mask & LOG_DDC) && j->iq) {
@@ -193,76 +154,6 @@ static void write_job(Logger *L, const Job *j)
             mat_write_int16(w, "Q", Q, (size_t)j->nSamples, (size_t)j->nCh);
             free(I);
             free(Q);
-            write_hdr(w, j);
-        }
-        files += finish(L, w, path);
-    }
-    for (int kind = 0; kind < 3; kind++) {                       /* DBF, MF, SLC */
-        static const char *sub[3] = { "dbf", "mf", "slc" };
-        const int bit = kind == 1 ? LOG_MF : kind == 2 ? LOG_SLC : LOG_DBF;
-        const CBlock *blk = kind == 1 ? j->mf : kind == 2 ? j->slc : j->dbf;
-        if (!(j->mask & bit) || (!blk[0].have && !blk[1].have)) continue;
-        snprintf(path, sizeof path, "%s/%s/%s_%07u.mat", L->dir, sub[kind], sub[kind], j->pulseNumber);
-        MatWriter *w = mat_write_open(path, 0);
-        if (w) {
-            for (int p = 0; p < N_PULSES; p++) {
-                const CBlock *c = &blk[p];
-                if (!c->have) continue;
-                const size_t n = (size_t)c->nBeams * c->n;
-                float *re = malloc(sizeof(float) * (n ? n : 1)), *im = malloc(sizeof(float) * (n ? n : 1));
-                if (!re || !im) abort();
-                to_matlab(c->re, c->nBeams, c->n, re);
-                to_matlab(c->im, c->nBeams, c->n, im);
-                const size_t dims[2] = { (size_t)c->nBeams, (size_t)c->n };
-                mat_write_single(w, g_pulseName[p], re, im, dims, 2);
-                free(re);
-                free(im);
-                char nm[40];
-                if (kind != 1) {                             /* DBF, SLC: the DDC samples */
-                    const double first = c->first + 1;
-                    snprintf(nm, sizeof nm, "%sFirstSample", g_pulseName[p]);
-                    mat_write_double(w, nm, &first, 1, 1);
-                } else if (cfg->pulse[p].range_m) {
-                    snprintf(nm, sizeof nm, "%sRange_m", g_pulseName[p]);
-                    mat_write_double(w, nm, cfg->pulse[p].range_m, 1, (size_t)cfg->pulse[p].nRange);
-                }
-            }
-            write_hdr(w, j);
-        }
-        files += finish(L, w, path);
-    }
-    if ((j->mask & LOG_DOPPLER) && (j->haveDop[0] || j->haveDop[1])) {
-        snprintf(path, sizeof path, "%s/doppler/doppler_%07u.mat", L->dir, j->pulseNumber);
-        MatWriter *w = mat_write_open(path, 0);
-        if (w) {
-            int nfft = 0;
-            for (int p = 0; p < N_PULSES; p++) {
-                if (!j->haveDop[p]) continue;
-                const int nB = j->dopBeams[p], nR = j->dopRange[p], nD = j->dopNfft[p];
-                nfft = nD;
-                const size_t n = (size_t)nB * nR * nD;
-                float *x = malloc(sizeof(float) * (n ? n : 1));
-                if (!x) abort();
-                const float *src = j->dop[p];                    /* [d][b][r] -> [b + nB (r + nR d)] */
-                for (int d = 0; d < nD; d++)
-                    for (int b = 0; b < nB; b++)
-                        for (int r = 0; r < nR; r++)
-                            x[b + (size_t)nB * (r + (size_t)nR * d)] = src[((size_t)d * nB + b) * nR + r];
-                const size_t dims[3] = { (size_t)nB, (size_t)nR, (size_t)nD };
-                mat_write_single(w, g_pulseName[p], x, NULL, dims, 3);
-                free(x);
-                char nm[40];
-                snprintf(nm, sizeof nm, "%sRange_m", g_pulseName[p]);
-                if (cfg->pulse[p].range_m) mat_write_double(w, nm, cfg->pulse[p].range_m, 1, (size_t)cfg->pulse[p].nRange);
-                double *v = malloc(sizeof(double) * (size_t)nD);
-                if (!v) abort();
-                for (int d = 0; d < nD; d++)          /* (a job of the mode before a change of the mode: NaN) */
-                    v[d] = nD == cfg->nfft ? -cfg->dopFreq_Hz[d] * cfg->pulse[p].lambda_m / 2 : NAN;
-                snprintf(nm, sizeof nm, "%sV_mps", g_pulseName[p]);
-                mat_write_double(w, nm, v, 1, (size_t)nD);
-                free(v);
-            }
-            if (nfft == cfg->nfft) mat_write_double(w, "f_Hz", cfg->dopFreq_Hz, 1, (size_t)nfft);
             write_hdr(w, j);
         }
         files += finish(L, w, path);
@@ -301,13 +192,11 @@ static void writer(Logger *L)
         if (!j) { mutex_unlock(&L->lock); break; }       /* stopped and empty */
         L->head = j->next;
         if (!L->head) L->tail = NULL;
-        L->writing = 1;
         mutex_unlock(&L->lock);
         const double t0 = now_seconds();
         write_job(L, j);
         const double dt = now_seconds() - t0;
         mutex_lock(&L->lock);
-        L->writing = 0;
         L->queuedBytes -= j->bytes;
         L->bytes += j->bytes;
         L->pris++;
@@ -409,6 +298,7 @@ Logger *logger_start(const char *folder, const char *name, int mask, const Radar
             const time_t now = time(NULL);
             fprintf(f, "Radar receiver log, started %s", ctime(&now));
             fprintf(f, "blocks:%s\n", blocks);
+            fprintf(f, "Capture only: DDC and empty detection records are available.\n");
             fprintf(f, "channels %d (DBF %d, SLC %d), beams %d, DDC %d samples at %.0f Hz, short %d / long %d range cells, "
                        "Doppler %d bins (%s), CPI %d pulses, radar mode %d\n", cfg->nCh, cfg->nChUsed,
                     cfg->slcEnabled ? cfg->nAux : 0, cfg->nBeams,
@@ -422,7 +312,6 @@ Logger *logger_start(const char *folder, const char *name, int mask, const Radar
         }
     }
     L->mask = mask;
-    L->cfg = cfg;
     L->startTime = now_seconds();
     mutex_init(&L->lock);
     cond_init(&L->notEmpty);
@@ -530,42 +419,6 @@ void logger_begin_pri(Logger *L, const PriData *pri)
     L->cur = j;
 }
 
-void logger_block(Logger *L, const BlockOutput *o)
-{
-    if (!L || !L->cur || o->pulse < 0 || o->pulse >= N_PULSES) return;
-    Job *j = L->cur;
-    if (o->kind == LOG_DOPPLER) {
-        if (!(L->mask & LOG_DOPPLER)) return;
-        const size_t n = (size_t)o->nfft * o->nBeams * o->nRange;
-        float *x = realloc(j->dop[o->pulse], sizeof(float) * (n ? n : 1));
-        if (!x) return;
-        memcpy(x, o->re, sizeof(float) * n);
-        j->dop[o->pulse] = x;
-        j->haveDop[o->pulse] = 1;
-        j->dopNfft[o->pulse] = o->nfft;
-        j->dopBeams[o->pulse] = o->nBeams;
-        j->dopRange[o->pulse] = o->nRange;
-        j->bytes += sizeof(float) * n;
-        return;
-    }
-    if (o->kind != LOG_DBF && o->kind != LOG_SLC && o->kind != LOG_MF) return;
-    if (!(L->mask & o->kind)) return;
-    CBlock *c = o->kind == LOG_DBF ? &j->dbf[o->pulse] : o->kind == LOG_SLC ? &j->slc[o->pulse] : &j->mf[o->pulse];
-    const int n = o->kind == LOG_MF ? o->nRange : o->nSamples;
-    const size_t m = (size_t)o->nBeams * n;
-    float *re = realloc(c->re, sizeof(float) * (m ? m : 1)), *im = re ? realloc(c->im, sizeof(float) * (m ? m : 1)) : NULL;
-    if (re) c->re = re;
-    if (!re || !im) return;
-    c->im = im;
-    memcpy(c->re, o->re, sizeof(float) * m);
-    memcpy(c->im, o->im, sizeof(float) * m);
-    c->have = 1;
-    c->nBeams = o->nBeams;
-    c->n = n;
-    c->first = o->first;
-    j->bytes += 2 * sizeof(float) * m;
-}
-
 static void add_row(double **rows, int *n, int *cap, const Detection *d)
 {
     if (*n == *cap) {
@@ -639,22 +492,4 @@ void logger_stop(Logger *L, LoggerStats *final)
     mutex_destroy(&L->lock);
     cond_destroy(&L->notEmpty);
     free(L);
-}
-
-void logger_when_idle(Logger *L, void (*fn)(void *), void *arg)
-{
-    if (!L) { fn(arg); return; }
-    mutex_lock(&L->lock);
-    while (L->head || L->writing) {                     /* the queued files first */
-        mutex_unlock(&L->lock);
-#ifdef _WIN32
-        Sleep(2);
-#else
-        struct timespec ts = { 0, 2000000L };
-        nanosleep(&ts, NULL);
-#endif
-        mutex_lock(&L->lock);
-    }
-    fn(arg);                                            /* the writer cannot start a job meanwhile */
-    mutex_unlock(&L->lock);
 }

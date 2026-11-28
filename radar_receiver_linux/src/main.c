@@ -1,5 +1,5 @@
 /*
- * main.c - radar receiver: DDC output over UDP -> processing -> plots.
+ * main.c - radar receiver: capture DDC samples from UDP in the DBF input buffers.
  *
  *   radar_receiver [options]
  *     --config FILE          receiver configuration from export_receiver_config.m
@@ -17,12 +17,8 @@
  *     --replay FILE          read the datagrams from FILE instead of the network
  *     --ppi                  show the PPI (Qt build only)
  *     --ppi-snapshot FILE    save the PPI as PNG at the end and close it
- *     --ppi-show MODE        PPI shows 'plots' (default, after the plot extractor),
- *                            'detections' (CFAR detections before it), 'both' or
- *                            'video' (DDC output averaged over the DBF elements), 'dbf'
- *                            (DBF output of the selected beam; only with the DBF), 'slc'
- *                            (sidelobe canceller output of the selected beam; only with
- *                            the SLC) or 'mf' (pulse compression output of the selected beam)
+ *     --ppi-show MODE        initial PPI view: plots, detections, both, video, dbf, slc or mf.
+ *                            Only antenna metadata is supplied to these views during capture.
  *     --ppi-beam N           beam shown by dbf / slc / mf and the range-Doppler tab (1 ... beams, default 1)
  *     --ppi-tab TAB          tab at the start: 'ppi' (default) or 'rd' (range-Doppler map + small PPI)
  *     --ppi-rd-rate HZ       range-Doppler maps per second of the tab (default cfg.display.rdRate_Hz)
@@ -31,15 +27,15 @@
  *     --baud N               serial baud rate (default 921600)
  *     --serial-content X     'detections' (default) or 'plots'
  *     --threads N            processing threads (default: all cores but one)
- *     --mf auto|direct|fft   matched filter: direct or FFT fast convolution (default auto: the faster)
- *     --update-every N       run Doppler/CFAR every N pulses (default from the configuration)
+ *     --mf auto|direct|fft   retained matched-filter configuration (default auto)
+ *     --update-every N       empty extractor update interval (default from the configuration)
  *     --plots-csv FILE       plot list (default plots.csv, '' = none)
  *     --detections-csv FILE  list of all pruned CFAR detections (default: none)
  *     --tracks-csv FILE      every track update and deletion (default: none; tracking is
  *                            switched on in the configuration, cfg.track.enable)
  *     --idle-timeout S       stop when no data came for S seconds after the first PRI (default 0 = never)
  *     --queue N              PRIs buffered between the input thread and the processing (default 64)
- *     --no-skip              never skip Doppler/CFAR updates when the processing falls behind
+ *     --no-skip              keep every empty extractor update when the receiver falls behind
  *     --log-dir DIR          log the processing chain from the start to DIR/<name> (also: tab
  *                            "Controls" of the PPI): one MAT-file per PRI and block (logger.c)
  *     --log-name NAME        name of the log folder (default log_<date>_<time>)
@@ -104,7 +100,6 @@ typedef struct {
     uint64_t nPlots, nDetections, nTrackUpdates, nConfirmed;
     uint32_t *confirmedIds;       /* confirmed track numbers already reported */
     size_t nConfirmedIds, capConfirmedIds;
-    double detArc_deg;            /* azimuth step between CPI updates (PPI detection arcs) */
     double console_ms, display_ms;   /* time in the console output and in the PPI calls */
     double log_ms;                /* time of the logging in the processing thread (copies) */
     Logger *log;                  /* the running log (NULL: none) */
@@ -125,9 +120,10 @@ static void on_signal(int sig)
 
 static void usage(void)
 {
-    puts("usage: radar_receiver [--config FILE] [--port N] [--format rddc|vbdr] [--record FILE] [--replay FILE]\n"
+    puts("Capture DDC samples at the DBF input. Plot extraction and tracking receive empty inputs.\n"
+         "usage: radar_receiver [--config FILE] [--port N] [--format rddc|vbdr] [--record FILE] [--replay FILE]\n"
          "                      [--config-m FILE] [--config-set STMT]... [--no-board]\n"
-         "                      [--ppi] [--ppi-snapshot FILE] [--ppi-show plots|detections|both|video|dbf|mf]\n"
+         "                      [--ppi] [--ppi-snapshot FILE] [--ppi-show plots|detections|both|video|dbf|slc|mf]\n"
          "                      [--ppi-beam N] [--ppi-tab ppi|rd] [--ppi-rd-rate HZ]\n"
          "                      [--ppi-rd-plot spectrum|range]\n"
          "                      [--serial DEVICE] [--baud N]\n"
@@ -287,9 +283,9 @@ static void apply_options(App *app, RadarConfig *cfg)
             cfg->prf[j].minHits = h > 1 ? h : 1;
         }
     }
-    app->detArc_deg = cfg->rate_dps * cfg->meanPri_s * cfg->updateEvery;
 }
 
+#ifdef RADAR_WITH_QT
 /* Doppler axis of the range-Doppler tab [m/s] (the long pulse, else the short one). */
 static void rd_axis(const RadarConfig *cfg, double *v0, double *v1)
 {
@@ -302,6 +298,8 @@ static void rd_axis(const RadarConfig *cfg, double *v0, double *v1)
         *v1 = v > *v1 ? v : *v1;
     }
 }
+
+#endif
 
 /* ------------------------------------------------------------------------ */
 /* Callbacks of the processor                                               */
@@ -355,7 +353,7 @@ static void on_detections(void *user, int pulse, const Detection *dets, int n)
 #ifdef RADAR_WITH_QT
     if (app->opt.ppi && n > 0) {
         const double t0 = now_seconds();
-        ppi_post_detections(dets, n, app->detArc_deg);
+        ppi_post_detections(dets, n, app->cfg.rate_dps * app->cfg.meanPri_s * app->cfg.updateEvery);
         app->display_ms += ms_since(t0);
     }
 #endif
@@ -438,41 +436,6 @@ static void on_track(void *user, const Track *t)
 #endif
 }
 
-/* DBF / pulse compression output of the selected beam (PPI display modes dbf, mf). */
-static void on_profile(void *user, int kind, const float *row, int nBins, double dR_m, double az_deg, double time_s)
-{
-    App *app = user;
-#ifdef RADAR_WITH_QT
-    const double t0 = now_seconds();
-    ppi_post_profile(kind, row, nBins, dR_m, az_deg, time_s);
-    app->display_ms += ms_since(t0);
-#else
-    (void)app; (void)kind; (void)row; (void)nBins; (void)dR_m; (void)az_deg; (void)time_s;
-#endif
-}
-
-/* Range-Doppler map of the selected beam (range-Doppler tab of the PPI). */
-static void on_rdmap(void *user, const RdMap *map)
-{
-    App *app = user;
-#ifdef RADAR_WITH_QT
-    const double t0 = now_seconds();
-    ppi_post_rdmap(map);
-    app->display_ms += ms_since(t0);
-#else
-    (void)app; (void)map;
-#endif
-}
-
-/* Block outputs of the processor (DBF, MF, Doppler) for the log. */
-static void on_block(void *user, const BlockOutput *out)
-{
-    App *app = user;
-    const double t0 = now_seconds();
-    logger_block(app->log, out);
-    app->log_ms += ms_since(t0);
-}
-
 static void on_antenna(void *user, double az_deg, double time_s, uint32_t scan)
 {
     App *app = user;
@@ -510,13 +473,12 @@ static void start_log(App *app, Processor *proc, const char *folder, const char 
     rt.configPath = app->opt.configPath;
     rt.alpha = processor_cfar_alpha(proc);
     rt.threads = processor_threads(proc);
-    rt.slowTimeSkipping = app->opt.replayPath == NULL && !app->opt.noSkip;   /* live: Doppler/CFAR skipped when behind */
+    rt.slowTimeSkipping = app->opt.replayPath == NULL && !app->opt.noSkip;   /* empty extractor updates may be skipped when behind */
     rt.havePri = app->havePri;
     rt.pulseNumber = app->lastPulse;
     rt.time_s = app->lastTime_s;
     rt.az_deg = app->lastAz_deg;
     app->log = logger_start(folder, name, mask, &app->cfg, &rt, err, sizeof err);
-    processor_set_log(proc, app->log ? mask & LOG_BLOCKS : 0);
     if (app->log) fprintf(stderr, "Logging to %s\n", logger_dir(app->log));
     else fprintf(stderr, "logging: %s\n", err);
 #ifdef RADAR_WITH_QT
@@ -528,14 +490,13 @@ static void start_log(App *app, Processor *proc, const char *folder, const char 
 #endif
 }
 
-/* Ends the log: the queued files are written first. */
-static void stop_log(App *app, Processor *proc)
+/* Flushes the queued records before closing the log. */
+static void stop_log(App *app)
 {
     if (!app->log) return;
     LoggerStats st;
     char dir[1024];
     snprintf(dir, sizeof dir, "%s", logger_dir(app->log));
-    if (proc) processor_set_log(proc, 0);
     Logger *L = app->log;
     app->log = NULL;
     logger_stop(L, &st);                           /* writes the queued files; st: the final state */
@@ -557,10 +518,8 @@ static void print_timing(const App *app, const Processor *proc, const UdpInput *
     fprintf(stderr, "\nPRIs processed: %llu (%llu CPI updates) in %.1f s; datagrams %llu, foreign %llu, "
             "incomplete PRIs %llu\n", (unsigned long long)t.pris, (unsigned long long)t.updates, wall_s,
             (unsigned long long)u.datagrams, (unsigned long long)u.foreign, (unsigned long long)u.prisIncomplete);
-    fprintf(stderr, "Processing time per PRI: %.3f ms (DBF %.3f, SLC %.3f, MF %.3f, MTI %.3f, Doppler %.3f, "
-            "CFAR+pruning %.3f, peak interpolation %.3f, extraction %.3f, tracking %.3f)\n", t.total_ms / n,
-            t.dbf_ms / n, t.slc_ms / n, t.mf_ms / n, t.mti_ms / n, t.doppler_ms / n, t.cfar_ms / n, t.interp_ms / n,
-            t.extract_ms / n, t.track_ms / n);
+    fprintf(stderr, "Processing time per PRI: %.3f ms (capture only, including extraction %.3f, tracking %.3f)\n",
+            t.total_ms / n, t.extract_ms / n, t.track_ms / n);
     fprintf(stderr, "Output per PRI: console %.3f ms, display (PPI calls) %.3f ms, logging (copies) %.3f ms\n", t.console_ms / n,
             t.display_ms / n, t.log_ms / n);
     if (t.skipped || queueDrops)
@@ -605,6 +564,7 @@ static void report_cfar(App *app, const Processor *proc, double default_dB, int 
 #endif
 }
 
+#ifdef RADAR_WITH_QT
 /* Labels of the CFAR and tracking rows of the timing panel (15 characters). */
 static void block_names(const RadarConfig *cfg, char *det, size_t detLen, char *trk, size_t trkLen)
 {
@@ -641,41 +601,37 @@ static void start_board(App *app)
     free(bi);
 }
 
-typedef struct { App *app; RadarConfig *next; } SwapArg;
+#endif
 
-static void swap_config(void *arg)                 /* (the logger's writer is idle) */
-{
-    SwapArg *a = arg;
-    radar_config_free(&a->app->cfg);
-    a->app->cfg = *a->next;
-}
-
-/* A new radar mode (or code, stagger pair, rotation speed, carrier) from the Radar Settings: the
- * open plots are closed, the processing starts again with the new configuration. Returns the new
- * processor (the old one when the new configuration cannot be used). */
-static Processor *change_config(App *app, Processor *proc, RadarConfig *next, int mode, const ProcessorCallbacks *cb,
-                                int threads)
+/* Install a new mode on the capture thread. Each pending log record owns its data. */
+static int change_config(App *app, Processor **active, RadarConfig *next, int mode, const ProcessorCallbacks *cb,
+                         int threads)
 {
     apply_options(app, next);
     if (next->udpFormat == UDP_FORMAT_VBDR && next->chNeeded > 4) {
         fprintf(stderr, "Radar Settings: mode %d uses the element %d, the VBDR stream carries 4: not used\n", mode,
                 next->chNeeded);
         radar_config_free(next);
-        return proc;
+        return 0;
     }
-    processor_flush(proc, cb);
-    const int logMask = app->log ? logger_mask(app->log) & LOG_BLOCKS : 0;
-    processor_destroy(proc);
-    SwapArg a = { app, next };
-    logger_when_idle(app->log, swap_config, &a);      /* the logger reads app->cfg */
-    proc = processor_create(&app->cfg, threads);
-    if (!proc) return NULL;
-    processor_set_log(proc, logMask);
-    app->detArc_deg = app->cfg.rate_dps * app->cfg.meanPri_s * app->cfg.updateEvery;
+    processor_flush(*active, cb);
+    RadarConfig previous = app->cfg;
+    app->cfg = *next;                      /* the processor borrows this stable config address */
+    Processor *replacement = processor_create(&app->cfg, threads);
+    if (!replacement) {
+        app->cfg = previous;
+        radar_config_free(next);
+        fprintf(stderr, "Radar Settings: cannot initialize capture buffers for mode %d; keeping mode %d\n",
+                mode, previous.radarMode);
+        return 0;
+    }
+    processor_destroy(*active);
+    *active = replacement;
+    radar_config_free(&previous);
     fprintf(stderr, "Radar mode %d in use: DDC %d samples, short %d / long %d range cells, CPI %d pulses, %.3g rpm\n",
             app->cfg.radarMode, app->cfg.nDdc, app->cfg.pulse[0].nRange, app->cfg.pulse[1].nRange, app->cfg.cpiLength,
             app->cfg.rate_dps * 60.0 / 360.0);
-    return proc;
+    return 1;
 }
 
 static int worker(void *arg)
@@ -714,15 +670,14 @@ static int worker(void *arg)
         app->exitCode = 1;
         return 1;
     }
-    ProcessorCallbacks cb = { on_detections, on_plot, on_antenna, app, on_track, on_profile, on_rdmap, on_block };
+    ProcessorCallbacks cb = {
+        .detections = on_detections, .plot = on_plot, .antenna = on_antenna, .user = app, .track = on_track
+    };
     if (app->opt.logDir) start_log(app, proc, app->opt.logDir, app->opt.logName, app->opt.logMask);
 #ifdef RADAR_WITH_QT
     char detName[48], trackName[64];
     block_names(&app->cfg, detName, sizeof detName, trackName, sizeof trackName);
     double lastTiming = 0.0;
-    VideoLayout video;                       /* raw video of the PPI (made when first shown) */
-    memset(&video, 0, sizeof video);
-    float *videoRow = NULL;
 #endif
     double default_dB = 10.0 * log10(app->cfg.alpha);
     if (!isnan(app->opt.cfarThreshold_dB))
@@ -770,13 +725,13 @@ static int worker(void *arg)
     }
     if (live)
         fprintf(stderr, "Waiting for the DDC stream on UDP port %d ...\n", app->opt.port);
-    /* While the processing is behind a live stream (more than a quarter of the
-     * queue waiting), the Doppler/CFAR updates are skipped; the fast-time
-     * processing keeps the CPI buffers complete. */
+    /* Under load the extractor may skip empty updates. Every accepted PRI is still copied. */
     const int skipAbove = app->opt.queue / 4 > 2 ? app->opt.queue / 4 : 2;
     const double t0 = now_seconds();
     double lastData = 0;                                        /* 0: no PRI yet */
+#ifdef RADAR_WITH_QT
     double lastLogStatus = 0;
+#endif
     while (!g_stop) {
 #ifdef RADAR_WITH_QT
         if (app->opt.ppi) {                                     /* Start / Stop logging in the tab Controls */
@@ -784,7 +739,7 @@ static int worker(void *arg)
             char folder[1024], name[256];
             if (ppi_take_log_request(&start, folder, sizeof folder, name, sizeof name, &mask)) {
                 if (start) start_log(app, proc, folder, name, mask);
-                else stop_log(app, proc);
+                else stop_log(app);
             }
             if (app->log && now_seconds() - lastLogStatus > 0.5) {    /* the state of the log */
                 LoggerStats st;
@@ -802,21 +757,12 @@ static int worker(void *arg)
             }
             RadarConfig next;
             int mode = 0;
-            if (board_control_take_config(app->board, &next, &mode, NULL)) {
-                proc = change_config(app, proc, &next, mode, &cb, threads);
-                if (!proc) {
-                    fprintf(stderr, "cannot create the processor of radar mode %d\n", mode);
-                    app->exitCode = 1;
-                    break;
-                }
+            if (board_control_take_config(app->board, &next, &mode, NULL) &&
+                change_config(app, &proc, &next, mode, &cb, threads)) {
                 default_dB = 10.0 * log10(app->cfg.alpha);
                 report_cfar(app, proc, default_dB, 1);
 #ifdef RADAR_WITH_QT
                 block_names(&app->cfg, detName, sizeof detName, trackName, sizeof trackName);
-                free(videoRow);                                 /* the video layout of the new mode */
-                videoRow = NULL;
-                video_layout_free(&video);
-                memset(&video, 0, sizeof video);
                 if (app->opt.ppi) {
                     double v0, v1;
                     rd_axis(&app->cfg, &v0, &v1);
@@ -852,27 +798,6 @@ static int worker(void *arg)
             }
         }
 #endif
-#ifdef RADAR_WITH_QT
-        if (app->opt.ppi && ppi_video_wanted() && pri->nCh >= app->cfg.chNeeded && pri->nSamples >= app->cfg.nDdc) {
-            const double tVideo = now_seconds();             /* the video of the PPI (display time) */
-            if (!videoRow && video_layout_init(&video, &app->cfg, app->cfg.maxRange_m) == 0)
-                videoRow = malloc(sizeof(float) * (size_t)video.nBins);
-            if (videoRow) {
-                video_row(&video, pri, videoRow);
-                ppi_post_video(videoRow, video.nBins, app->cfg.nChUsed, video.dR_m, pri->az_deg, pri->time_s);
-            }
-            app->display_ms += ms_since(tVideo);
-        }
-#endif
-#ifdef RADAR_WITH_QT
-        if (app->opt.ppi) {                                  /* what the PPI shows: profile, range-Doppler map */
-            int beam = 0;
-            const int kind = ppi_profile_wanted(&beam);
-            processor_set_profile(proc, kind, beam);
-            const int rd = ppi_rdmap_wanted(&beam);
-            processor_set_rdmap(proc, rd, beam, 1.0 / app->cfg.rdRate_Hz);   /* cfg.display.rdRate_Hz */
-        }
-#endif
         if (live && !app->opt.noSkip)
             processor_set_slow_time(proc, input_thread_backlog(input) <= skipAbove);
         if (app->log) {                                        /* the DDC output of the PRI as received */
@@ -899,13 +824,8 @@ static int worker(void *arg)
     }
     const uint64_t queueDrops = input_thread_dropped(input);
     input_thread_stop(input);
-    if (!proc) {
-        stop_log(app, NULL);
-        udp_input_close(in);
-        return 1;
-    }
     processor_flush(proc, &cb);
-    stop_log(app, proc);
+    stop_log(app);
     print_timing(app, proc, in, queueDrops, now_seconds() - t0);
     if (app->cfg.udpFormat == UDP_FORMAT_VBDR) {
         UdpStats us;
@@ -919,10 +839,6 @@ static int worker(void *arg)
         app_timing(app, proc, &tm);
         ppi_post_timing(&tm, detName, trackName);
     }
-#endif
-#ifdef RADAR_WITH_QT
-    free(videoRow);
-    video_layout_free(&video);
 #endif
     fprintf(stderr, "Plots: %llu, CFAR detections after pruning: %llu\n",
             (unsigned long long)app->nPlots, (unsigned long long)app->nDetections);
@@ -971,21 +887,11 @@ int main(int argc, char **argv)
     }
     apply_options(&app, &app.cfg);
     if (app.opt.quiet < 0) app.opt.quiet = !app.cfg.consolePlots;
-    fprintf(stderr, "Configuration: %d element(s) (%d processed), %d beam(s), DDC %d samples, short %d / long %d range cells, "
-            "CPI %d pulses, %s %d x %d row(s), update every %d pulse(s), plots need %d update(s)\n", app.cfg.nCh,
-            app.cfg.nChUsed, app.cfg.nBeams, app.cfg.nDdc, app.cfg.pulse[0].nRange, app.cfg.pulse[1].nRange,
-            app.cfg.cpiLength, app.cfg.dopplerMethod == DOPPLER_NUFFT ? "NUFFT" : "FFT", app.cfg.nfft, app.cfg.nRows,
-            app.cfg.updateEvery, app.cfg.minHits);
+    fprintf(stderr, "Capture only: DDC samples stop at the DBF input. Plot extraction and tracking receive empty inputs.\n");
     {
         char list[256];
         element_list(app.cfg.chDbf, app.cfg.nChUsed, list, sizeof list);
-        fprintf(stderr, "DBF elements %s", list);
-        if (app.cfg.slcEnabled) {
-            element_list(app.cfg.chSlc, app.cfg.nAux, list, sizeof list);
-            static const char *algo[3] = { "QRD-SMI", "QRD-RLS", "NLMS" };
-            fprintf(stderr, "; sidelobe canceller %s with the auxiliary elements %s", algo[app.cfg.slcMethod], list);
-        }
-        fprintf(stderr, "\n");
+        fprintf(stderr, "DBF input: elements %s, %d DDC samples per element in the input PRI\n", list, app.cfg.nDdc);
     }
     fprintf(stderr, "DDC stream: %s format, UDP port %d\n", app.cfg.udpFormat == UDP_FORMAT_VBDR ? "VBDR" : "RDDC",
             app.opt.port);
@@ -1002,33 +908,10 @@ int main(int argc, char **argv)
             fprintf(stderr, " %.1f Hz (CPI %d, FFT %d)", 1.0 / app.cfg.prf[j].pri_s, app.cfg.prf[j].cpiLength, app.cfg.prf[j].nfft);
         fprintf(stderr, "\n");
     }
-    for (int i = 0; i < N_PULSES; i++) {
-        const PulseConfig *pc = &app.cfg.pulse[i];
-        if (!pc->enable) {
-            fprintf(stderr, "%s pulse: off\n", pulse_name(i));
-            continue;
-        }
-        if (pc->fc_Hz > 0)
-            fprintf(stderr, "%s pulse: carrier %.3f MHz, Doppler span %.1f m/s\n", pulse_name(i), pc->fc_Hz / 1e6,
-                    pc->vrSpan_mps);
-        if (pc->waveform == WAVE_PHASE_CODE)
-            fprintf(stderr, "%s pulse: phase code of %d chips, %s filter of %d taps (%.2f ... %.2f km)\n", pulse_name(i),
-                    pc->nChips, pc->compression == COMPRESSION_MISMATCH ? "mismatch" : "matched", pc->nTaps,
-                    pc->range_m[0] / 1e3, pc->range_m[pc->nRange - 1] / 1e3);
-        else
-            fprintf(stderr, "%s pulse: LFM, matched filter of %d taps (%.2f ... %.2f km)\n", pulse_name(i), pc->nTaps,
-                    pc->range_m[0] / 1e3, pc->range_m[pc->nRange - 1] / 1e3);
-    }
-    fprintf(stderr, "CFAR %s %s (window: range %d+%d, Doppler %d+%d guard+training cells per side), SNR noise: %s, ",
-            cfar_type_name(app.cfg.cfarType), cfar_method_name(app.cfg.cfarMethod), app.cfg.guardRange, app.cfg.trainRange, app.cfg.guardDoppler,
-            app.cfg.trainDoppler, app.cfg.snrNoise == SNR_NOISE_CFAR ? "CFAR window" : "median of the map");
-    fprintf(stderr, "Clutter filter: %s (%d taps); peak interpolation: Doppler %s, elevation %s\n",
-            app.cfg.mtiType == MTI_FIR ? "FIR" : "canceller", app.cfg.nMtiTaps, app.cfg.dopplerInterp ? "on" : "off",
-            app.cfg.elevationInterp && app.cfg.dbfEnabled ? "on" : "off");
     if (app.cfg.trackEnable && app.cfg.trackMethod == TRACK_METHOD_PMBM)
         fprintf(stderr, "tracking: PMBM %d-D, IMM-UKF of %d models, %d global hypotheses\n", app.cfg.trackDim,
                 app.cfg.pmbmNModels, app.cfg.pmbmMaxHyp);
-    if (app.cfg.trackEnable && app.cfg.trackMethod == TRACK_METHOD_TOMHT)
+    else if (app.cfg.trackEnable && app.cfg.trackMethod == TRACK_METHOD_TOMHT)
         fprintf(stderr, "tracking: TOMHT %d-D, IMM-UKF of %d models, %d global hypotheses (k-best %d), %d-scan pruning\n",
                 app.cfg.trackDim, app.cfg.pmbmNModels, app.cfg.tomhtMaxHyp, app.cfg.tomhtKBest, app.cfg.tomhtNScan);
     else if (app.cfg.trackEnable)

@@ -2,20 +2,18 @@
 %   The six-target tests take about 35 minutes each in Octave 8.4 on a
 %   4-vCPU VM. Each writes about 18 GB of raw data (output/test_<mode>/raw_pulses),
 %   checks it and deletes it again (call test_six_targets(mode, true) to keep
-%   the files). When the C receiver is built (radar_receiver_<os>/build/radar_receiver,
-%   Linux or macOS), test_c_receiver compares it with the MATLAB processing
-%   (about 20 minutes per run: fixed and staggered PRF, 1-D range and Doppler
-%   CFAR, the GO, SO and OS detectors and the PMBM tracker), and test_multi_scan sends three scans through it (about 40 minutes).
-%   test_clutter takes about 5 minutes, test_tracker_pmbm about 3 minutes, each
-%   test_scenarios run (3 scans, 48 elements) 2 - 3 hours (1 element: about
-%   20 minutes). All tests together take about 14 hours (about 7 hours in
-%   three parallel Octave sessions on 4 vCPUs).
+%   the files). When the Linux receiver is built, the integration tests
+%   check live DDC capture and replay, including across scans, with empty
+%   plot and track outputs. The 48-element MATLAB scenario tests can take
+%   several hours in Octave.
 %   The PPI tests need graphics: in Octave without a display run
 %   xvfb-run octave --no-gui --eval run_all_tests (octave-cli has no
 %   graphics toolkit: the interactive PPI test is skipped, the other tests
 %   run without the PPI).
 
-addpath(fileparts(mfilename('fullpath')));
+testDir = fileparts(mfilename('fullpath'));
+rootDir = fileparts(testDir);
+addpath(testDir, rootDir, fullfile(rootDir, 'src'));
 tests = cell(0, 2);                                  % {name, test function} in the order they run
 
 for mode = {'fixed', 'staggered'}
@@ -70,34 +68,16 @@ tests(end+1, :) = {'Ten random targets in the terrain clutter, 3 scans: plots an
 
 receiverBin = fullfile(receiver_dir(), 'build', 'radar_receiver');
 if isunix && exist(receiverBin, 'file')
-    for mode = {'fixed', 'staggered'}
-        tests(end+1, :) = {sprintf('C receiver vs MATLAB (%s PRF)', mode{1}), ...
-                           @() test_c_receiver(mode{1}, receiverBin)}; %#ok<SAGROW>
+    for mode = {'fixed', 'staggered', 'scan2scan'}
+        tests(end+1, :) = {sprintf('Linux C receiver capture and replay (%s PRF)', mode{1}), ...
+                           @() test_c_receiver(mode{1}, receiverBin, [], [], false, [], [], [], 1, ...
+                           {'sim.sectors_deg', [20 20.2]})}; %#ok<SAGROW>
     end
-    for method = {'range', 'doppler'}
-        tests(end+1, :) = {sprintf('C receiver vs MATLAB (fixed PRF, %s CFAR)', method{1}), ...
-                           @() test_c_receiver('fixed', receiverBin, [], [], false, method{1})}; %#ok<SAGROW>
-    end
-    % other CFAR detectors and the PMBM tracker in both programs
-    combos = {'fixed', '2d', 'os', 'pmbm'; 'fixed', 'range', 'go', 'pmbm'; 'fixed', 'doppler', 'so', 'ekf'; ...
-              'staggered', '2d', 'ca', 'pmbm'; 'fixed', '2d', 'ca', 'tomht'};
-    for i = 1:size(combos, 1)
-        c = combos(i, :);
-        tests(end+1, :) = {sprintf('C receiver vs MATLAB (%s PRF, CFAR %s %s, %s tracker)', c{1}, upper(c{3}), c{2}, ...
-                           upper(c{4})), @() test_c_receiver(c{1}, receiverBin, [], [], false, c{2}, c{3}, c{4})}; %#ok<SAGROW>
-    end
-    % radar modes and their options in both programs
-    tests(end+1, :) = {'C receiver vs MATLAB (scan-to-scan PRF)', @() test_c_receiver('scan2scan', receiverBin, 50020)};
-    tests(end+1, :) = {'C receiver vs MATLAB (mode 2: sub-pulses at 11 / 321 us, receive windows, PRI 1.8 ms)', ...
-                       @() test_c_receiver('fixed', receiverBin, 50022, [], false, [], [], [], 2)};
-    tests(end+1, :) = {'C receiver vs MATLAB (mode 0, stagger pair 3, codes 2 / 4, manual DDC record from 0 us)', ...
-                       @() test_c_receiver('staggered', receiverBin, 50023, [], false, [], [], [], 0, ...
+    tests(end+1, :) = {'Linux C receiver with manual DDC layout and saved CFAR/tracker parameters', ...
+                       @() test_c_receiver('staggered', receiverBin, 50023, 1, false, 'range', 'go', 'pmbm', 0, ...
                        {'prf.staggerSet', 3; 'wave.short.codeIndex', 2; 'wave.long.codeIndex', 4; ...
-                        'rx.manualDdc', true; 'rx.nDdc', 1800; 'rx.ddcT0_s', 0})};
-    tests(end+1, :) = {'C receiver vs MATLAB (mode 7 of 0 ... 7, only the long pulse, stagger pair 2)', ...
-                       @() test_c_receiver('staggered', receiverBin, 50024, [], false, [], [], [], 7, ...
-                       {'modes.available', 0:7; 'wave.short.enable', false; 'prf.staggerSet', 2})};
-    tests(end+1, :) = {'Three scans through the C receiver: tracks on the targets only (fixed PRF)', ...
+                        'rx.manualDdc', true; 'rx.nDdc', 1800; 'rx.ddcT0_s', 0; 'sim.sectors_deg', [20 20.2]})};
+    tests(end+1, :) = {'Three scans of DDC capture with empty reports (fixed PRF)', ...
                        @() test_multi_scan('fixed', 3)};
     tests(end+1, :) = {'C DDC file generator radar_generate_ddc against generate_ddc_files (and the C receiver)', ...
                        @test_generate_ddc_c};

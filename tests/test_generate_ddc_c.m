@@ -19,10 +19,9 @@ function ok = test_generate_ddc_c()
 %      power of both receive windows over 15 separated azimuths agrees within
 %      2.5 dB (one random map: it scatters); the run is reproducible (the same
 %      files with another number of threads).
-%   3. The C files of the six targets (one scan, clutter, noise) through the C
-%      receiver (radar_stream_send -> radar_receiver): every target that the
-%      MATLAB test finds gives a plot.
-%   Needs the receiver project built (radar_receiver_<os>/build).
+%   3. The deterministic C files from case 1 through the Linux receiver (radar_stream_send -> radar_receiver): every generated PRI is
+%      present in the recording and the plot and track reports remain empty.
+%   Needs the receiver project built (radar_receiver_linux/build).
 
 root = fileparts(fileparts(mfilename('fullpath')));
 addpath(root, fullfile(root, 'src'));
@@ -162,50 +161,33 @@ end
 if st ~= 0, fprintf('%s', txt); end
 ok = report(sprintf('reproducible: %d PRIs with 1 thread equal to those with 3 threads', numel(fl)), same) && ok;
 
-%% 3) the six targets through the C receiver
+%% 3) replay the first deterministic C generator case through the receiver
 recv = fullfile(build, 'radar_receiver');  send = fullfile(build, 'radar_stream_send');
 if isunix && exist(recv, 'file') && exist(send, 'file')
-    c = base;
-    c.targets = six_targets_scenario();
-    c.sim.sectors_deg = target_sectors(setup_radar(c), c.targets);
-    fc = fullfile(out, 'six_c');
-    write_config_m(c, fullfile(out, 'six_cfg.m'));
-    export_targets_csv(c.targets, fullfile(out, 'six_targets.csv'));
-    t0 = tic;
-    [st, txt] = system(sprintf('"%s" --config-m "%s" --targets "%s" --out "%s" --no-raw --quiet', gen, ...
-                               fullfile(out, 'six_cfg.m'), fullfile(out, 'six_targets.csv'), fc));
-    tGen = toc(t0);
+    fc = fullfile(out, 'det1_c');
     nFiles = numel(dir(fullfile(fc, 'ddc_*.mat')));
-    cfgFile = fullfile(out, 'six.bin');  rec = fullfile(out, 'six.rec');  plotsCsv = fullfile(out, 'six_plots.csv');
-    done = fullfile(out, 'six.done');  logf = fullfile(out, 'six.log');
-    evalc('export_receiver_config(c, cfgFile)');
+    cfgFile = fullfile(out, 'capture.bin');  rec = fullfile(out, 'capture.rec');
+    plotsCsv = fullfile(out, 'plots.csv');  tracksCsv = fullfile(out, 'tracks.csv');
+    done = fullfile(out, 'capture.done');  logf = fullfile(out, 'capture.log');
+    export_receiver_config(base, cfgFile);
     port = 50420;
-    system(sprintf('("%s" --config "%s" --port %d --record "%s" --plots-csv "" --idle-timeout 10 --quiet > "%s" 2>&1; echo $? > "%s") &', ...
+    system(sprintf('("%s" --config "%s" --port %d --record "%s" --plots-csv "" --idle-timeout 5 --quiet > "%s" 2>&1; echo $? > "%s") &', ...
                    recv, cfgFile, port, rec, logf, done));
     pause(2);
     [st2, txt2] = system(sprintf('"%s" "%s" --port %d --speed 0.05 --no-gaps --quiet', send, fc, port));
     t = tic;
     while ~exist(done, 'file') && toc(t) < 300, pause(1); end
-    [~, rtxt] = system(sprintf('"%s" --config "%s" --replay "%s" --plots-csv "%s" --no-skip --quiet 2>&1', recv, ...
-                               cfgFile, rec, plotsCsv));
-    P = csvread_skip(plotsCsv);
-    found = false(1, numel(c.targets));
-    for i = 1:numel(c.targets)
-        for r = 1:size(P, 1)
-            R = target_geometry(c.targets(i), P(r, 1), c.ant.height_m);
-            found(i) = found(i) || abs(P(r, 3) - R) < 300;
-        end
-    end
-    nOn = sum(found);
-    good = st == 0 && st2 == 0 && nFiles > 0 && all(found);
-    if st ~= 0, fprintf('%s', txt); end
+    [st3, rtxt] = system(sprintf(['"%s" --config "%s" --replay "%s" --plots-csv "%s" ' ...
+                                 '--tracks-csv "%s" --no-skip --quiet 2>&1'], ...
+                                 recv, cfgFile, rec, plotsCsv, tracksCsv));
+    liveOk = exist(done, 'file') == 2 && str2double(strtrim(fileread(done))) == 0;
+    good = check_receiver_capture(rtxt, nFiles, plotsCsv, tracksCsv) && ...
+           liveOk && st2 == 0 && st3 == 0;
     if st2 ~= 0, fprintf('%s', txt2); end
-    ok = report(sprintf(['six targets: %d PRIs generated in C in %.0f s, through the C receiver: %d plots, %d of %d ', ...
-                         'targets found (%s)'], nFiles, tGen, size(P, 1), nOn, numel(found), ...
-                        strjoin({c.targets(~found).name}, ' ')), good) && ok;
+    ok = report(sprintf('%d C-generated PRIs captured with empty reports', nFiles), good) && ok;
     if ~good, fprintf('%s', rtxt); end
 else
-    fprintf('  C receiver not built: the six-target check is skipped\n');
+    fprintf('  C receiver not built: the capture check is skipped\n');
 end
 
 rmdir(out, 's');
@@ -255,21 +237,6 @@ function q = prctile_(x, p)
 x = sort(x(:));
 if isempty(x), q = NaN; return; end
 q = x(max(1, ceil(p * numel(x))));
-end
-
-function M = csvread_skip(file)
-% Numeric rows of a CSV file with a header line.
-M = zeros(0, 3);
-if ~exist(file, 'file'), return; end
-txt = fileread(file);
-lines = regexp(txt, '\r?\n', 'split');
-rows = {};
-for i = 2:numel(lines)
-    if isempty(strtrim(lines{i})), continue; end
-    v = str2double(strsplit(lines{i}, ','));
-    rows{end+1} = v; %#ok<AGROW>
-end
-if ~isempty(rows), M = vertcat(rows{:}); end
 end
 
 function ok = report(msg, ok)

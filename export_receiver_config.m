@@ -1,16 +1,8 @@
 function export_receiver_config(cfg, fileName)
-%EXPORT_RECEIVER_CONFIG  Write the receiver configuration for the C receiver (radar_receiver_<os>/, <os> = windows or linux: receiver_dir.m).
-%
-%   EXPORT_RECEIVER_CONFIG(cfg, fileName) runs setup_radar(cfg) and writes
-%   everything the C receiver needs to process the DDC output that the
-%   simulator streams over UDP (DBF matrix, pulse compression filters:
-%   matched or, for a phase code, mismatch; range axes, CPI length, MTI
-%   weights, Doppler window and noise gains, CFAR method, window, factor and
-%   tested range cells, CFAR detector (CA, GO, SO, OS), noise floor of the SNR, plot extraction and tracker
-%   settings, clutter filter, peak interpolation). Export again
-%   whenever cfg changes, before starting the C receiver. Default file:
-%   both radar_receiver_windows/config/radar_config.bin and
-%   radar_receiver_linux/config/radar_config.bin.
+%EXPORT_RECEIVER_CONFIG  Write the Linux receiver configuration.
+%   EXPORT_RECEIVER_CONFIG(cfg, fileName) preserves the complete receiver
+%   configuration, including parameters for the disabled processing blocks.
+%   The default destination is radar_receiver_linux/config/radar_config.bin.
 %
 %   Without MATLAB: the C program radar_export_config of the receiver project
 %   (CLion run configuration of the same name) reads radar_config.m itself and
@@ -25,10 +17,7 @@ root = fileparts(mfilename('fullpath'));
 addpath(root, fullfile(root, 'src'));
 if nargin < 1, cfg = radar_config(); end
 if nargin < 2 || isempty(fileName)
-    fileNames = {fullfile(root, 'radar_receiver_windows', 'config', 'radar_config.bin'), ...
-                 fullfile(root, 'radar_receiver_linux',  'config', 'radar_config.bin')};
-else
-    fileNames = {fileName};                         % explicit destination: write only that file
+    fileName = fullfile(receiver_dir(), 'config', 'radar_config.bin');
 end
 sys = setup_radar(cfg);
 
@@ -229,30 +218,27 @@ if strcmp(tk.method, 'tomht')                                            % TOMHT
     r{end+1} = {'tomhtParams', [q.pd, q.maxHyp, q.kBest, q.logHypPrune, q.nScan, q.confirmScore, q.deleteScore, q.pDelete]};
 end
 
-for kFile = 1:numel(fileNames)
-    fileName = fileNames{kFile};
-    folder = fileparts(fileName);
-    if ~isempty(folder) && ~exist(folder, 'dir'), mkdir(folder); end
-    fid = fopen(fileName, 'w', 'ieee-le');
-    if fid < 0, error('Cannot write %s', fileName); end
-    cleanFile = onCleanup(@() fclose(fid));
-    fwrite(fid, 'RADRXCFG', 'char');
-    fwrite(fid, [2 numel(r)], 'uint32');
-    for i = 1:numel(r)
-        name = r{i}{1};
-        isCplx = ~isreal(r{i}{2});                 % before double(): it drops the complex flag of a
-        value = double(r{i}{2});                   % value without imaginary part (real phase code)
-        nameBytes = zeros(1, 32);
-        nameBytes(1:numel(name)) = double(name);
-        fwrite(fid, nameBytes, 'uint8');
-        fwrite(fid, [isCplx, size(value, 1), size(value, 2)], 'uint32');
-        if ~isCplx
-            fwrite(fid, value(:), 'double');
-        else
-            fwrite(fid, [real(value(:)).'; imag(value(:)).'], 'double');
-        end
+folder = fileparts(fileName);
+if ~isempty(folder) && ~exist(folder, 'dir'), mkdir(folder); end
+fid = fopen(fileName, 'w', 'ieee-le');
+if fid < 0, error('Cannot write %s', fileName); end
+cleanFile = onCleanup(@() fclose(fid));
+fwrite(fid, 'RADRXCFG', 'char');
+fwrite(fid, [2 numel(r)], 'uint32');
+for i = 1:numel(r)
+    name = r{i}{1};
+    isCplx = ~isreal(r{i}{2});                 % before double(): it drops the complex flag of a
+    value = double(r{i}{2});                   % value without imaginary part (real phase code)
+    nameBytes = zeros(1, 32);
+    nameBytes(1:numel(name)) = double(name);
+    fwrite(fid, nameBytes, 'uint8');
+    fwrite(fid, [isCplx, size(value, 1), size(value, 2)], 'uint32');
+    if ~isCplx
+        fwrite(fid, value(:), 'double');
+    else
+        fwrite(fid, [real(value(:)).'; imag(value(:)).'], 'double');
     end
-    clear cleanFile;                              % close before reporting / next destination
-    fprintf('Receiver configuration (%d records, %s PRF) written to %s\n', numel(r), cfg.prf.mode, fileName);
 end
+clear cleanFile;                              % close before reporting
+fprintf('Receiver configuration (%d records, %s PRF) written to %s\n', numel(r), cfg.prf.mode, fileName);
 end

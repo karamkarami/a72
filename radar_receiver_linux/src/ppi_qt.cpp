@@ -1,8 +1,8 @@
 /*
  * ppi_qt.cpp - interactive Qt PPI (plan position indicator) of the radar receiver.
  *
- * The worker thread posts antenna positions and plots with ppi_post_antenna()
- * and ppi_post_plot(). These calls only store the data under a mutex; a timer
+ * The capture worker posts antenna positions. The plot and track inputs stay
+ * empty during capture. Display updates are stored under a mutex; a timer
  * in the GUI thread (25 Hz) takes the new data and repaints the widget.
  *
  * Interaction:
@@ -25,8 +25,7 @@
  *
  * Panel on the right of the window (PpiWindow): display mode (plots after the
  * plot extractor, CFAR detections before it, both, or the raw video), a button that saves a
- * screenshot of the PPI, and the CFAR threshold [dB] of the running
- * processing: Apply sends the value to the worker (ppi_take_cfar_request),
+ * screenshot of the PPI, and the configured CFAR threshold [dB]: Apply sends the value to the worker (ppi_take_cfar_request),
  * which reports the threshold it uses back (ppi_post_cfar_threshold); Default
  * restores the design value of the configuration.
  *
@@ -41,7 +40,7 @@
  * the scan boundary (the start azimuth of the antenna) does not matter.
  *
  * Raw video (display mode Video, ppi_post_video): the DDC output of every PRI
- * averaged over the elements, both receive intervals joined (video.c). The
+ * averaged over the elements, both receive intervals joined. The
  * widget keeps the newest data of every 0.25 deg azimuth bin (the mean of the
  * PRIs while the antenna is in the bin) and draws it as an image: colour =
  * power from 3 dB below the noise floor (running 10th percentile of the
@@ -1530,7 +1529,7 @@ void PpiWidget::drawStatus(QPainter &p) const
             const QString what = mode_ == DisplayMode::Video ? QStringLiteral("Video")
                                : QStringLiteral("%1 %2").arg(raw_name(mode_)).arg(beam_text(g_beam.load()));
             line1 += std::isfinite(videoNoise_dB_) ? QStringLiteral("    %1 (noise %2 dB)").arg(what).arg(videoNoise_dB_, 0, 'f', 1)
-                                                   : QStringLiteral("    %1 (no data yet)").arg(what);
+                                                   : QStringLiteral("    %1 (capture only)").arg(what);
         } else if (mode_ != DisplayMode::Detections)
             line1 += QStringLiteral("    Plots %1 / %2").arg((qulonglong)visibleCount()).arg((qulonglong)plots_.size());
         if (mode_ != DisplayMode::Plots && raw_kind(mode_) < 0)
@@ -2349,8 +2348,7 @@ void RdWidget::drawEmpty(QPainter &p, const QFontMetrics &fm)
     const double r1 = emptyMaxRange_m_ / 1e3, vLo = g_rdVmin, vHi = g_rdVmax > g_rdVmin ? g_rdVmax : g_rdVmin + 1.0;
     const double lo = -3.0, hi = 20.0;
     p.setPen(kColorLabel);
-    p.drawText(QPointF(16.0, 40.0), fm.elidedText(QStringLiteral("no data yet: the map, the colour scale and the plot below "
-                                                                 "appear with the first CPI update of the receiver"),
+    p.drawText(QPointF(16.0, 40.0), fm.elidedText(QStringLiteral("Capture only: DDC samples stop at the DBF input."),
                                                   Qt::ElideRight, std::max(50, width() - 24)));
     auto grid = [&](const QRectF &r, double x0, double x1, double y0, double y1, bool yDown) {
         p.fillRect(r, QColor(6, 6, 6));
@@ -2426,7 +2424,7 @@ void RdWidget::paintEvent(QPaintEvent *)
     const QString pause = paused_ ? QStringLiteral("   [PAUSED]") : QString();
     if (!hasFrame()) {
         p.drawText(QPointF(16.0, 22.0), (frame_.valid ? QStringLiteral("Range-Doppler map: no range cell yet")
-                                                      : QStringLiteral("Range-Doppler map: waiting for a CPI update of %1 ...")
+                                                      : QStringLiteral("Range-Doppler map: %1 (capture only)")
                                                             .arg(beam_text(g_beam.load()))) + pause);
         p.setFont(small);
         drawEmpty(p, fm);                                   /* the axes, grid and labels without data */
@@ -2876,7 +2874,7 @@ public:
             if (!path.isEmpty()) saved_->setText(QStringLiteral("saved: %1").arg(path));
         });
 
-        title(QStringLiteral("CFAR threshold [dB]"));
+        title(QStringLiteral("Configured CFAR threshold [dB]"));
         cfar_ = new QDoubleSpinBox(panel);
         cfar_->setRange(0.0, 50.0);
         cfar_->setDecimals(2);

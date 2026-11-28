@@ -1,12 +1,9 @@
-# Radar receiver: processes the DDC output that the MATLAB simulator streams
-# over UDP (DBF, matched filter, MTI, Doppler, 2-D CFAR, plot extraction),
-# with an optional Qt PPI and an optional serial output of the detections.
-# CMake 3.21: C_STANDARD 11 gives MSVC /std:c11 (needed for 'restrict').
+# Linux receiver for Ethernet DDC capture, board control and the optional Qt PPI.
 cmake_minimum_required(VERSION 3.21)
 project(radar_receiver LANGUAGES C)   # Linux project (radar_receiver_linux)
 
 option(RADAR_WITH_QT     "Build the Qt PPI display (Qt 6 or Qt 5 Widgets)" ON)
-option(RADAR_OPENMP      "Use OpenMP threads"                              ON)
+option(RADAR_OPENMP      "Use OpenMP for the DDC simulator tools"           ON)
 option(RADAR_NATIVE      "Optimise for the CPU of the build machine"       ON)
 option(RADAR_BUILD_TESTS "Build the unit tests (ctest)"                    ON)
 
@@ -21,8 +18,7 @@ set(CMAKE_C_EXTENSIONS OFF)
 # Qt from the distribution (qt6-base-dev or qtbase5-dev) is found without a path;
 # another Qt: -DCMAKE_PREFIX_PATH=<Qt>/lib/cmake
 
-# Compiler flags. No -ffast-math: the elevation of a plot is NaN without
-# beamforming and the processing relies on IEEE behaviour.
+# Compiler flags. The configuration and display use IEEE NaN values.
 include(CheckCCompilerFlag)
 if(MSVC)
     add_compile_options(/W3 /fp:precise)
@@ -47,24 +43,12 @@ else()
 endif()
 
 # ---------------------------------------------------------------------------
-# Processing library
+# Receiver library
 # ---------------------------------------------------------------------------
 add_library(radar_core STATIC
     src/config.c
-    src/fft.c
+    src/cfar_settings.c
     src/extractor.c
-    src/subpulse_input.c
-    src/dbf.c
-    src/sidelobe_canceller.c
-    src/range_processing.c
-    src/cpi_buffer.c
-    src/mti.c
-    src/doppler.c
-    src/cfar.c
-    src/pruning.c
-    src/detection_reports.c
-    src/peak_interpolation.c
-    src/display_taps.c
     src/tracker.c
     src/tracker_ekf.c
     src/tracker_pmbm.c
@@ -75,7 +59,6 @@ add_library(radar_core STATIC
     src/serial_out.c
     src/platform.c
     src/input_thread.c
-    src/video.c
     src/logger.c
     src/params_mat.c
     tools/mat_write.c
@@ -85,22 +68,6 @@ target_include_directories(radar_core PRIVATE tools)       # mat_write.h (the lo
 
 if(RADAR_OPENMP)
     find_package(OpenMP COMPONENTS C)
-    if(OpenMP_C_FOUND)
-        target_link_libraries(radar_core PUBLIC OpenMP::OpenMP_C)
-        # OpenMP::OpenMP_C only adds -fopenmp at link time when the C linker
-        # is used ($<LINK_LANGUAGE:C>). Programs that also link the Qt PPI use
-        # the C++ linker, so pass the flag for that case too; otherwise GCC /
-        # MinGW gives "undefined reference to GOMP_parallel, omp_get_num_threads".
-        if(NOT MSVC AND OpenMP_C_FLAGS)
-            target_link_options(radar_core INTERFACE
-                "$<$<LINK_LANGUAGE:CXX>:${OpenMP_C_FLAGS}>")
-        endif()
-    else()
-        message(WARNING "OpenMP not found: the receiver runs single-threaded")
-    endif()
-endif()
-if(NOT OpenMP_C_FOUND AND NOT MSVC)
-    target_compile_options(radar_core PRIVATE -Wno-unknown-pragmas)   # the omp pragmas are ignored
 endif()
 find_package(Threads REQUIRED)
 target_link_libraries(radar_core PUBLIC Threads::Threads)
@@ -244,11 +211,6 @@ if(RADAR_OPENMP AND OpenMP_C_FOUND)
     target_link_libraries(radar_live_sim PRIVATE OpenMP::OpenMP_C)
 endif()
 
-# Processing time per block on synthetic PRIs (no network, display or console):
-# radar_bench --config FILE [--threads N] [--thresholds DB,DB,...]
-add_executable(radar_bench tools/bench_processor.c)
-target_link_libraries(radar_bench PRIVATE radar_core)
-
 # Windows: copy the Qt DLLs and plugins next to a program that uses the PPI,
 # so it starts without Qt's bin folder on PATH.
 function(radar_deploy_qt target)
@@ -276,30 +238,11 @@ if(RADAR_BUILD_TESTS)
     add_executable(test_core tests/test_core.c)
     target_link_libraries(test_core PRIVATE radar_core)
     add_test(NAME core COMMAND test_core ${CMAKE_CURRENT_SOURCE_DIR}/config/radar_config.bin)
-    # phase codes with mismatch filters (export_receiver_config.m, see README)
+    # Capture accepts the existing phase-coded and single-channel configurations.
     add_test(NAME core_phasecode COMMAND test_core ${CMAKE_CURRENT_SOURCE_DIR}/config/radar_config_phasecode.bin)
-    # one receive element (no DBF): four-step FFT matched filter, CFAR split into range chunks
     add_test(NAME core_1ch COMMAND test_core ${CMAKE_CURRENT_SOURCE_DIR}/config/radar_config_1ch.bin)
 
-    # Compare the production detector with direct sums over its training cells.
-    add_executable(test_cfar tests/test_cfar.c)
-    target_link_libraries(test_cfar PRIVATE radar_core)
-    add_test(NAME cfar COMMAND test_cfar ${CMAKE_CURRENT_SOURCE_DIR}/config/radar_config.bin)
-    add_test(NAME cfar_1ch COMMAND test_cfar ${CMAKE_CURRENT_SOURCE_DIR}/config/radar_config_1ch.bin)
-
-    # the same sources as the other CLion project of the receiver
-    # (radar_receiver_windows <-> radar_receiver_linux), when it is there
-    get_filename_component(RADAR_PROJECT_NAME "${CMAKE_CURRENT_SOURCE_DIR}" NAME)
-    get_filename_component(RADAR_PARENT "${CMAKE_CURRENT_SOURCE_DIR}" DIRECTORY)
-    if(RADAR_PROJECT_NAME STREQUAL "radar_receiver_windows")
-        set(RADAR_SIBLING "${RADAR_PARENT}/radar_receiver_linux")
-    else()
-        set(RADAR_SIBLING "${RADAR_PARENT}/radar_receiver_windows")
-    endif()
-    if(EXISTS "${RADAR_SIBLING}/src")
-        add_test(NAME same_sources COMMAND ${CMAKE_COMMAND} -DA=${CMAKE_CURRENT_SOURCE_DIR} -DB=${RADAR_SIBLING}
-                 -P ${CMAKE_CURRENT_SOURCE_DIR}/tests/check_same_sources.cmake)
-    endif()
+    add_test(NAME extractor COMMAND test_core)
 
     add_executable(test_tracker tests/test_tracker.c)
     target_link_libraries(test_tracker PRIVATE radar_core)
@@ -312,7 +255,7 @@ if(RADAR_BUILD_TESTS)
         target_link_libraries(test_ddc_files PRIVATE ZLIB::ZLIB)
     endif()
     add_test(NAME ddc_files COMMAND test_ddc_files)
-    # the logging of the receiver (tab Controls, --log-dir): every block, read back
+    # Capture logging: raw DDC files and empty detection records, read back
     add_test(NAME log_files COMMAND test_ddc_files --log ${CMAKE_CURRENT_SOURCE_DIR}/config/radar_config_1ch.bin)
 
     # radar_export_config: the MATLAB subset of its interpreter, and the export of
@@ -328,7 +271,7 @@ if(RADAR_BUILD_TESTS)
     add_test(NAME core_exported COMMAND test_core ${CMAKE_CURRENT_BINARY_DIR}/radar_config_exported.bin)
     set_tests_properties(export_config PROPERTIES FIXTURES_SETUP exported_config)
     set_tests_properties(core_exported PROPERTIES FIXTURES_REQUIRED exported_config)
-    # options of radar_config.m exported and processed: one sub-pulse off, the sub-pulses on their
+    # options of radar_config.m exported and loaded by the capture receiver: one sub-pulse off, the sub-pulses on their
     # own carriers with the clutter filter up to 50 km and a CPI of 96 pulses, the TOMHT tracker,
     # the scan-to-scan PRF, radar mode 1, radar mode 7 with only the long pulse, radar mode 2 (short pulse sent at
     # 11 us, receive windows set in the PRI), the Blackman Doppler window and "agility": stagger pair 3,
@@ -361,8 +304,8 @@ if(RADAR_BUILD_TESTS)
             # staggered PRF with the NUFFT Doppler processing (Chebyshev window of the non-uniform samples)
             set(stmt "cfg.prf.mode = 'staggered'; cfg.proc.staggerDoppler = 'nufft'; cfg.proc.nufft.window = 'chebyshev';")
         elseif(variant STREQUAL "channels")
-            # 4 of the 48 elements in the DBF (a sub-array of elements 5 ... 8: not the first channels)
-            set(stmt "cfg.rx.nChannelsUsedDbf = [5 6 7 8];")
+            # Four nonconsecutive DBF elements in a nonascending capture order.
+            set(stmt "cfg.rx.nChannelsUsedDbf = [8 4 7 2];")
         elseif(variant STREQUAL "slc")
             # DBF of the elements 1 ... 44, sidelobe canceller with the elements 45 ... 48
             set(stmt "cfg.rx.nChannelsUsedDbf = 1:44; cfg.rx.nChannelsUsedSlc = 45:48; cfg.slc.enable = true;")
@@ -405,6 +348,11 @@ if(RADAR_BUILD_TESTS)
     add_test(NAME udp_input COMMAND test_udp_input)
 
     if(NOT WIN32)
+        add_executable(test_receiver_cli tests/test_receiver_cli.c)
+        target_link_libraries(test_receiver_cli PRIVATE radar_core radar_ddc_files)
+        add_test(NAME receiver_cli COMMAND test_receiver_cli $<TARGET_FILE:radar_receiver>
+                 ${CMAKE_CURRENT_SOURCE_DIR}/config/radar_config_1ch.bin)
+
         add_executable(test_serial tests/test_serial.c)
         target_link_libraries(test_serial PRIVATE radar_core)
         find_library(UTIL_LIBRARY util)

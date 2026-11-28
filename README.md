@@ -12,12 +12,10 @@ processing chain (CFAR, tracker, windows, CPI buffer, ...; see "Radar
 modes"). The PRF is fixed, staggered or changes from scan to scan.
 
 The code needs no MATLAB toolbox (UDP streaming uses `udpport` or Java). It
-was tested with GNU Octave 8.4. The folders `radar_receiver_windows/` and
-`radar_receiver_linux/` (two CLion projects with the same sources) hold a C
-version of the whole receiver processing (CMake project for CLion). It
-processes the DDC output that the simulator streams over UDP and has an
-optional Qt PPI and serial output (see `radar_receiver_windows/README.md`
-or `radar_receiver_linux/README.md`; below `radar_receiver_<os>`).
+was tested with GNU Octave 8.4. The Linux C receiver stores the streamed DDC
+samples at its DBF input and supplies empty inputs to plot extraction and
+tracking. The diagram below describes the MATLAB simulation. For the Linux
+build, board controls and PPI, see the [receiver guide](radar_receiver_linux/README.md).
 
 ```
  PRI:  short pulse 25 us at 0 | receive (near range) | long pulse 150 us at 200 us | receive (far range)
@@ -33,7 +31,7 @@ or `radar_receiver_linux/README.md`; below `radar_receiver_<os>`).
         |                       \--> optional DDC files: output/ddc_pulses/ddc_<n>.mat
         |                             (replay_ddc_udp.m sends them later with the PRI timing)
         |                       \--> optional UDP: int16 DDC output + pulse/scan/azimuth header
-        |                             (-> radar_receiver_<os>/, the same processing in C)
+        |                             (-> Linux receiver, store raw I/Q at DBF input)
         v  split in time: short-pulse samples | long-pulse samples
  DBF (21 x 48 matrix, off for 1 element; the elements cfg.rx.nChannelsUsedDbf) -> [21 beams x nSamples] per sub-pulse
  SLC (optional, cfg.slc): every beam minus the auxiliary elements cfg.rx.nChannelsUsedSlc with adaptive
@@ -140,12 +138,7 @@ take it into account:
   processing down only a little: the CA-CFAR costs the same at any
   threshold, the pruning takes maxima over the whole map when there are
   many detections, so its time is bounded by the map size (see Pruning
-  below), and the C receiver does the local peak test inside its CFAR,
-  finds the plot extractor groups in a hash grid and selects the noise
-  floor median among a few values (`radar_receiver_<os>/README.md`, Speed: one
-  element, 80 km, 0.35 ms instead of 1.44 ms per PRI at the default
-  threshold with 3 threads of a small VM, 0.87 ms instead of 2.33 ms at
-  6 dB). With a CFAR
+  below). With a CFAR
   threshold so low that a large part of the cells are false alarms
   (Pfa 1e-2 and more) the plot extractor and above all the tracker still
   get thousands of false plots. The simulator sends the DDC output of one
@@ -267,7 +260,7 @@ cfg = radar_config;                 % only the DDC files, in parallel (parfor, P
 cfg.io.saveRaw = false;
 cfg.ddc.outputRate_Hz = 4e6;        % DDC output at 2 MHz (default) or 4 MHz
 info = generate_ddc_files(cfg, 8);  % 8 workers -> output/ddc_pulses/ddc_<n>.mat
-% (the same without MATLAB: radar_receiver_<os>/build/radar_generate_ddc, see below)
+% (the same without MATLAB: radar_receiver_linux/build/radar_generate_ddc, see below)
 
 cfg = radar_config;                 % new options (all in radar_config.m)
 cfg.wave.long.enable = false;       % sub-pulses on/off ...
@@ -290,19 +283,19 @@ cd tests
 run_all_tests                       % SNR budget, UDP, ghost and six-target tests
 ```
 
-C receiver (see `radar_receiver_<os>/README.md`):
+C receiver (see `radar_receiver_linux/README.md`):
 
 ```matlab
 cfg = radar_config;  cfg.udp.enable = true;
 export_receiver_config(cfg);        % configuration file for the C receiver
-% start radar_receiver_<os>/build/radar_receiver --ppi, then:
+% start radar_receiver_linux/build/radar_receiver --ppi, then:
 results = run_radar_sim(cfg);
 ```
 
 The configuration file of the C receiver can also be written without
 MATLAB: the program `radar_export_config` of the receiver project (a run
 configuration of the same name in CLion) reads `radar_config.m` itself and
-writes the same `config/radar_config.bin` (see `radar_receiver_<os>/README.md`,
+writes the same `config/radar_config.bin` (see `radar_receiver_linux/README.md`,
 "Configuration without MATLAB").
 
 `make_input_files.m` creates the default input files in `inputs/`. The
@@ -319,7 +312,7 @@ file was built for other values (for example after you change
 | `modes/radar_config_mode_<k>.m` | the settings of radar mode k = 0 ... 7: waveforms (each sub-pulse on or off), transmit times, receive windows, DDC record, PRF, files, STC and the whole receiver processing chain (see "Radar modes") |
 | `src/apply_radar_mode.m` | runs the mode file of `cfg.modes.active` |
 | `src/select_prf_profile.m` | scan-to-scan PRF: the slow-time settings (CPI, FFT, Doppler axis, noise gains, notch) of the PRF of a scan |
-| `export_receiver_config.m` | writes the configuration of the C receiver (`radar_receiver_<os>/config/radar_config.bin`; without MATLAB: `radar_export_config` of the receiver project) |
+| `export_receiver_config.m` | writes the configuration of the C receiver (`radar_receiver_linux/config/radar_config.bin`; without MATLAB: `radar_export_config` of the receiver project) |
 | `run_radar_sim.m` | main loop: generation, recording, DDC/streaming, processing, display |
 | `replay_ddc_udp.m` | sends recorded DDC files (`ddc_<n>.mat`) over UDP, unchanged, with the original PRI timing |
 | `src/swlog_to_ddc.m` | converts a DDC log of the real receiver (`.swlog`, format of `SwlogReader.m`: 84-byte header + float32 I/Q of 4 channels, log modes 0 ... 3) into DDC files `ddc_<n>.mat` of this project (one per PRI, int16, the receive windows at their place in the DDC record, header from the PRF counter and azimuth); options for the PRI, DDC rate, t0, channels, scale. The receiver configuration must match (channels, DDC rate, record length, windows) |
@@ -368,8 +361,8 @@ file was built for other values (for example after you change
 | `src/random_targets_scenario.m` | `cfg.scenario.random.n` (10) targets with random RCS, position, altitude, speed and heading in the limits of `cfg.scenario.random` (reproducible: seed) |
 | `src/six_targets_scenario.m`, `make_target.m`, `target_state.m`, `target_geometry.m`, `illumination_time.m`, `target_sectors.m` | targets: constant velocity or with maneuvers (`make_target(..., maneuvers)`: rows `[tStart turnRate_dps accelAlong_mps2 accelUp_mps2]`, coordinated turns and constant accelerations, integrated in closed form by `target_state.m`) |
 | `tests/` | tests (see below) |
-| `radar_receiver_windows/`, `radar_receiver_linux/` | the receiver processing in C (CMake/CLion, Qt PPI, serial output), one project per operating system with the same `src`, `tests`, `tools` and `config` (test `same_sources`; the Linux one also has real-time options) |
-| `src/receiver_dir.m` | the folder of the C receiver for this computer (`ispc`: Windows, else Linux) |
+| `radar_receiver_linux/` | Linux DDC receiver (CMake/CLion), board controls and Qt PPI |
+| `src/receiver_dir.m` | the folder of the Linux C receiver |
 | `src/track_tomht.m` | TOMHT tracker: track-oriented MHT, k-best global hypotheses (Murty), N-scan pruning, IMM-UKF filter (`cfg.track.method = 'tomht'`) |
 | `src/plot_vr_span.m`, `plot_params.m` | the span of the Doppler axis of a plot on the carrier of its sub-pulse (trackers) |
 | `src/save_block_file.m` | matched filter / Doppler output of a PRI to a .mat file (`cfg.io.saveMf`, `cfg.io.saveDoppler`) |
@@ -416,14 +409,10 @@ bins) and the decision whether the plot velocity is unambiguous hold for
 every scan (the widest bin, the smallest span). The blind speeds move with
 the PRF from scan to scan.
 
-The C receiver does the same: the configuration file holds one set of
-slow-time settings per PRF (records `s2s<j>_...`; the records without the
-prefix are those of PRF 1), the PRI header carries the number of the PRF of
-the scan in its stagger index (`pulse_header.m`), and the receiver switches
-the settings, the FFT, the plot extractor and the tracker's Doppler spans
-when that number changes (closing the open plots, restarting the CPIs). The
-range-Doppler tab of the PPI follows the Doppler axis of the scan.
-`radar_generate_ddc` simulates the scan-to-scan PRF too.
+The receiver configuration file holds one set of slow-time settings per PRF
+(records `s2s<j>_...`, with the unprefixed records for PRF 1). The PRI header
+carries the scan PRF number in its stagger index. `radar_generate_ddc`
+simulates the scan-to-scan PRF too.
 
 ## PRI timeline and range coverage
 
@@ -466,9 +455,9 @@ lies in it; with `[]` when its whole filter input lies inside the receive
 interval, so that the leakage samples are never processed. The range cells of
 a sub-pulse are the echoes that lie whole inside its window: delays
 `rxStart_s - tTx_s` ... `rxEnd_s - tTx_s - width_s` (mode 2: short 4.35 -
-31.8 km, long 31.8 - 200 km, handover without a gap). The C receiver accepts
-DDC records longer than the configured one (for example the DDC output of the
-whole PRI) and takes only the receive windows out of them.
+31.8 km, long 31.8 - 200 km, handover without a gap). The Linux receiver
+also accepts DDC records longer than the configured one, such as the DDC
+output of the whole PRI.
 
 **Manual DDC record** (`cfg.rx.manualDdc = true` in the mode file): the
 record holds `cfg.rx.nDdc` DDC samples, the first at `cfg.rx.ddcT0_s` in the
@@ -675,8 +664,7 @@ there, at the same beam and Doppler, behind very strong far targets.
     must be given then).
   The old `cfg.rx.nChannelsUsed` stops with a message. The C receiver gets
   the lists as `chDbf` / `chSlc` (0-based) and accepts PRIs with the
-  channels up to the largest element number used (e.g. a DDC stream of 4
-  channels); its raw video averages the DBF elements.
+  channels up to the largest element number used (e.g. a DDC stream of 4 channels).
 * **Sidelobe canceller (SLC)** (`cfg.slc`, `radar_config.m`; off by
   default): after the DBF, before the pulse compression. Every beam (the
   main channel; the single element without DBF) gets the auxiliary elements
@@ -720,10 +708,9 @@ there, at the same beam and Doppler, behind very strong far targets.
   only 20 instead of 38 dB (128: to 2 dB above the noise).
   A strong target inside the training samples is partly cancelled too, and a
   jammer in the main beam of a beam cannot be cancelled without the target
-  of that direction. `sidelobe_canceller.m`; the C receiver does the same in
-  double precision (`sidelobe_canceller.c`; it equals MATLAB to 1e-6). The PPI shows
-  the SLC output of the selected beam (display mode *SLC out*, only with the
-  SLC; *DBF out* is the output before the SLC, only with the DBF).
+  of that direction. The MATLAB implementation is `sidelobe_canceller.m`.
+  The simulator PPI shows the selected beam in *DBF out* and *SLC out*
+  when the corresponding stage is enabled.
 * **Noise jammers** (`cfg.jammer`, off by default): one value per jammer in
   every vector: effective radiated power `erp_W`, noise bandwidth
   `bandwidth_Hz` around `fc_Hz` (`[]` = `cfg.fc`), azimuth `az_deg`,
@@ -833,8 +820,7 @@ there, at the same beam and Doppler, behind very strong far targets.
   flat, 1 with the fixed PRF) so the noise floor stays flat across the limit;
   the CFAR looks are the smaller of both. Clutter beyond the limit is not
   cancelled: use `cfg.cfar.notchMaxRange_m` (the zero-Doppler bins) together
-  with it. Exported as `mtiMaxRange_m`, `noiseGainBypass`; the C receiver
-  does the same (`mti.c` and `doppler.c`, test `core` / `core_carriers`).
+  with it. Both exporters include `mtiMaxRange_m` and `noiseGainBypass`.
 * **Doppler:** fixed PRF: 3-pulse canceller (112 outputs), Hamming window
   and one FFT whose length is the next power of 2 of the number of pulses
   (114 -> 128). Staggered PRF: the MTI weights of the selected (T, w) pair of
@@ -1139,7 +1125,7 @@ there, at the same beam and Doppler, behind very strong far targets.
   both neighbours and the parabola has a maximum (otherwise the beam centre).
   Both refine the CFAR detections before the plot extractor, so the plots,
   the PPI, the serial output and the tracker (radial velocity measurement)
-  get the refined values; the C receiver does the same. The plot SNR is measured against the noise floor of the beam (the
+  get the refined values. The plot SNR is measured against the noise floor of the beam (the
   median of its range-Doppler map), or with `cfg.report.snrNoise = 'cfar'`
   against the CFAR noise estimate of the cell (no median is computed; too
   low near strong targets and clutter residue, see `radar_config.m`). The
@@ -1357,7 +1343,7 @@ files are bit-identical to those of `run_radar_sim` (`test_generate_ddc`).
 ```matlab
 cfg = radar_config;  cfg.io.saveRaw = false;  cfg.sim.nScans = 3;
 info = generate_ddc_files(cfg, 8);                    % -> cfg.io.ddcFolder
-radar_receiver_<os>/build/radar_stream_send output/ddc_pulses --port 50000   % (shell) to the C receiver
+radar_receiver_linux/build/radar_stream_send output/ddc_pulses --port 50000   % (shell) to the C receiver
 ```
 
 ### Generating the DDC files without MATLAB (C, `radar_generate_ddc`)
@@ -1382,12 +1368,11 @@ MATLAB's (headers equal, at most a few samples 1 LSB apart: MATLAB sums the
 signal in single precision) with 2 and 4 MHz, other carriers, the long pulse
 off and phase codes; with fixed clutter reflectivities the same over the
 mountains and the hills; the random clutter and noise power agree within
-1 dB / 0.3 dB; the six targets generated in C give their 6 plots in the C
-receiver. See `radar_receiver_<os>/README.md`.
+1 dB / 0.3 dB. See `radar_receiver_linux/README.md`.
 
 ```
-radar_receiver_<os>/build/radar_generate_ddc --set "cfg.sim.sectors_deg = [20 45];" --no-raw
-radar_receiver_<os>/build/radar_stream_send output/ddc_pulses --port 50000
+radar_receiver_linux/build/radar_generate_ddc --set "cfg.sim.sectors_deg = [20 45];" --no-raw
+radar_receiver_linux/build/radar_stream_send output/ddc_pulses --port 50000
 ```
 
 ### Replaying the DDC files over UDP
@@ -1395,7 +1380,7 @@ radar_receiver_<os>/build/radar_stream_send output/ddc_pulses --port 50000
 `replay_ddc_udp.m` reads the DDC files and sends them to a receiver
 without any processing: the stored samples and header go out in the same
 datagrams as the live stream below, so the receiver (for example
-`radar_receiver_<os>/`) cannot tell a replay from the simulator. The PRIs are
+`radar_receiver_linux/`) cannot tell a replay from the simulator. The PRIs are
 sent with the original timing:
 
 ```matlab
@@ -1432,12 +1417,12 @@ stats = replay_ddc_udp('output/ddc_pulses', 'host', '192.168.1.20', 'port', 5000
   datagrams up to 64 kB) instead of 245 with 1400 bytes.
 
 For exact real-time timing use the C sender `radar_stream_send` of
-`radar_receiver_<os>/` (see its README). It reads the same folder (files saved
+`radar_receiver_linux/` (see its README). It reads the same folder (files saved
 with `-v6` or `-v7`; without zlib a built-in inflate reads `-v7`), sends the same datagrams, and
 keeps the PRI timing within microseconds at 2.7 Gbit/s:
 
 ```sh
-radar_receiver_<os>/build/radar_stream_send output/ddc_pulses --host 192.168.1.20 --port 50000
+radar_receiver_linux/build/radar_stream_send output/ddc_pulses --host 192.168.1.20 --port 50000
 ```
 
 ### UDP stream
@@ -1596,8 +1581,7 @@ command, keep the written values (a read returns them; they start with the
 settings of the simulation) and answer like the board. `run_radar_sim`,
 `replay_ddc_udp` and `radar_stream_send` do not change their data: after
 another mode in the receiver, run them again in that mode (else the
-receiver ignores the PRIs whose layout differs, or processes them with the
-wrong settings). `radar_live_sim` changes its simulation with the commands
+receiver ignores PRIs whose layout differs). `radar_live_sim` changes its simulation with the commands
 (below).
 
 ### Radar Settings of the PPI
@@ -1673,7 +1657,7 @@ higher). When the computer is too slow, the PRIs go out later than real
 time (the PRTs of the stream stay those of the radar) and a warning says by
 how much; `--speed 0.2` slows it down on purpose. With 48 elements,
 `'full'` takes tens of milliseconds per PRI on 4 cores (far slower than real
-time); one element and `'fast'` keeps up with 1000 PRIs/s on 2 cores. See `radar_receiver_<os>/README.md`.
+time); one element and `'fast'` keeps up with 1000 PRIs/s on 2 cores. See `radar_receiver_linux/README.md`.
 
 ## SNR budget
 
@@ -1713,27 +1697,31 @@ budget.
 | `test_vhf_challenges` | demanding cases at 170 MHz (one CPI each, clutter): ADC overload detected at 60 dB without STC, none with the STC (and at 30 dB without it); strong targets at 5, 8, 12 and 21 km (up to 10 m^2) give one detection and no ghost of their eclipsed long-pulse echo with the STC (the number without it is printed); targets at 30 and 23.5 km (deepest long-window STC) behind a strong near target are detected, no other long-pulse detection; fixed PRF: blind at 5 m/s, 30 - 430 m/s detected with the right velocity; staggered PRF: the row blind speed (225 m/s) flagged and not detected, 150 m/s detected; two targets 300 m apart resolved; 33 000 CFAR detections pruned in about a second, exactly as the direct rules |
 | `test_clutter` | clutter power and terrain (5 min): the CNR measured at the matched filter output equals `cfg.clutter.cnr_dB` (60, 72.7, 85 dB) and `cnr_dB = []` keeps `sigma0_dB`; desert and sea 15 dB below land; nothing flat beyond the horizon, mountains seen beyond it, their back slopes shadowed, one steering vector per elevation group; internal motion of every type (sea: its drift); no ADC clipping over 360 deg at the default CNR, clipping above the warning at +15 dB; one CPI over land, hills, mountains, desert and sea: the target detected, nothing else |
 | `test_scenarios(scenario, ...)` | several scans (default 3, 48 elements, fixed PRF, terrain clutter) of the `'six'`, `'challenge'` or `'random'` scenario through `run_radar_sim`, with the simulated sectors around every look at every target. A target is expected in a scan unless it is at a blind speed, has less than 3 dB of SNR margin, is out of range or lies in the CFAR window of a stronger (or nearly as strong) target of the same pulse; it must give plots in all expected scans but one and, with enough scans, a confirmed track (not required above the DBF beams, 40 deg, for a 3-D track, or for a crosser faster than 15 deg per scan); at most 2 false plots per scan, no false confirmed track, no ADC overload; a maneuvering target (more than 2 m/s^2: C11 - C13) needs its track only with the PMBM tracker; options: `'prf'`, `'terrain'` (`'uniform'`, `'regions'`, `'off'`), `'cnrOffset'`, `'gainOffset'`, `'nElements'`, `'seed'`, `'method'` (`'ekf'`, `'pmbm'`) |
-| `test_multi_scan(mode, nScans, buildDir, replayOnly, trackMethod, cfarType)` | several scans of the six-target scenario through the C receiver (DDC files, `radar_stream_send`): every PRI received, a confirmed track on every target not at a blind speed, no confirmed false track, at most 2 false plots per scan; `replayOnly` processes the recording of an earlier run again, also with another tracker (`'ekf'`, `'pmbm'`) or CFAR detector |
+| `test_multi_scan` | stream and replay generated DDC over several scans and check empty receiver output |
 | `test_processing_options` | the windows of `window_function.m` (Chebyshev and Kaiser equal `chebwin` / `kaiser`, the peak sidelobe level and mainlobe of every window, the non-uniform evaluation equals the uniform window at uniform positions, unknown names refused for range, Doppler and NUFFT); the range window of the LFM matched filter (Taylor, Chebyshev lower the range sidelobes); the NUFFT of the staggered PRF (a flat noise floor of 1 in every bin for every stagger phase, the bins equal the direct non-uniform DFT, a target at +250 m/s in its own bin where the de-interleaved rows fold it, the notch bin at zero velocity, none on a grid without it); `cfg.rx.nChannelsUsedDbf` (elements 1:4 and [3 10 17 40] of 48: the columns of these elements with unit noise gain; one element: no DBF; 0, 49, repeated or fractional numbers refused), the old `cfg.rx.nChannelsUsed` refused, `cfg.rx.nChannelsUsedSlc` (an element in both lists, the SLC without auxiliary elements refused) |
-| `test_slc` | the sidelobe canceller: `sidelobe_canceller.m` on synthetic data (a 30 dB jammer cancelled to within 1 dB of the noise by QRD-SMI, QRD-RLS and NLMS, a target outside the training samples kept, without a jammer less than 0.5 dB more noise, QRD-SMI equal to the QRD-RLS Givens rotations with lambda 1, two jammers); the jammer model (its power over the noise of an element as the run summary predicts, the azimuth pattern, the phase step from element to element); `radar_generate_ddc` and `radar_live_sim` (full and fast) the same power and phase as MATLAB; the C receiver on the DDC files of `run_radar_sim` with the jammer: its logged DBF and SLC outputs equal MATLAB's for every algorithm; the display modes (*DBF out* only with the DBF, *SLC out* only with the SLC); one main element with an SLC; (not `test_slc(true)`) a weak target behind the elevation sidelobe of a jammer with the hills of the terrain in the beam: detected without the jammer, missed with it, with every SLC algorithm detected again within 3 dB and no false plot over the clutter; the SLC without a jammer: no false plot |
+| `test_slc` | the sidelobe canceller: `sidelobe_canceller.m` on synthetic data (a 30 dB jammer cancelled to within 1 dB of the noise by QRD-SMI, QRD-RLS and NLMS, a target outside the training samples kept, without a jammer less than 0.5 dB more noise, QRD-SMI equal to the QRD-RLS Givens rotations with lambda 1, two jammers); the jammer model (its power over the noise of an element as the run summary predicts, the azimuth pattern, the phase step from element to element); `radar_generate_ddc` and `radar_live_sim` (full and fast) the same power and phase as MATLAB; one main element with an SLC; (not `test_slc(true)`) a weak target behind the elevation sidelobe of a jammer with the hills of the terrain in the beam: detected without the jammer, missed with it, with every SLC algorithm detected again within 3 dB and no false plot over the clutter; the SLC without a jammer: no false plot |
 | `test_cfar` | the five CFAR detectors (CA, GO, SO, OS, CE) with the three windows on exponential noise: false alarm rate 1e-3 in the interior (CA also at the range edges, the shifted window; GO / SO edges reported), targets in the first and last range cell detected, only the tested range interval is tested, the noise estimate equals the statistic computed directly from the (shifted) window, also when the whole tested interval lies within the edge cells; OS and CE testing only the local maxima gives the same local maxima as testing every cell; `cfar_pfa` against the single-look closed forms of CA, GO, SO and OS, and for CE (the censored mean of the exponential order statistics) within 0.2 % |
 | `test_tracker_pmbm` | PMBM tracker with IMM-UKF on synthetic plots (target positions from `target_state`, plots at the antenna looks, errors of `cfg.track`, folded radial velocity), 3-D and 2-D, against the EKF on the same plots: six targets with 8 false plots per scan (fixed and staggered PRF): one confirmed track per target, no false track; a 4 deg/s turn: one track, smaller position error than the EKF, CT dominant in the turn; a 6 m/s^2 acceleration: one track, CA dominant, smaller velocity error than the EKF; Pd 0.7 with 30 false plots per scan: every target detected in the last 3 scans tracked, at most one false track; two targets 200 m apart and two crossing targets: no merge, no swap; track termination after the missed scans; speed gate; the 13 challenge targets with detections from the SNR budget: every target detected in the last 3 scans tracked, no false track |
 | `test_tracker` | EKF tracker on synthetic plots of the six targets over 5 scans with false plots, 3-D and 2-D, CV and CA, with and without the radial velocity: one confirmed track per target, close to it, no false track; the radial velocity lowers the velocity error after two scans; staggered PRF (folded plot velocities): the track radial velocity is unfolded; GNN with two targets 200 m apart (nearest neighbour would merge them); CA against CV on a target accelerating at 4 m/s^2; when built, the C tracker gives the same track updates |
 | `test_peak_interpolation` | peak interpolation: a peak that is Gaussian in Doppler and across the beams gives its exact fractional Doppler bin (radial velocity) and beam (elevation); the Doppler axis wraps; the lowest beam keeps its centre; with the options off the bin and beam centres stay (the C `test_cfar` checks the same in `peak_interpolation.c`) |
 | `test_new_options` | the options of this revision: `cfg.proc.cpiMode` auto / manual; `cfg.mti.maxRange_m` (a stationary echo cancelled before the limit and kept beyond it, a flat noise floor on both sides); the long pulse off (the short pulse to 80.6 km, a target at 50 km as a short-pulse plot), the short pulse off (blind below 22.9 km, long-pulse plots only); the sub-pulses on 165 / 175 MHz (IF 30 MHz for both, LO 135 / 145 MHz, echo spectra at the ADC on 30 MHz and the short-pulse echo in the long window on 20 MHz, the radial velocity of each plot on its own carrier within one Doppler bin, the DBF beams scaled by fc / fc_Hz); `cfg.io.saveMf` / `saveDoppler` (one file per PRI / per CPI update, block sizes, `[]` for a sub-pulse that is off); the PPI video noise floor over a mountain sector (0.5 dB); `radar_export_config` writes the same records as `export_receiver_config` for all of them, the TOMHT tracker, the Blackman Doppler window, a short pulse at 11 us with set receive windows and radar mode 2, the CE-CFAR (its table), the NUFFT (its matrices), the channels used and the range / Doppler windows |
 | `test_tracker_tomht` | the cases of `test_tracker_pmbm` with the TOMHT tracker (`test_tracker_pmbm('tomht')`), and the C TOMHT tracker on the same calls |
-| `test_generate_ddc_c` | the C program `radar_generate_ddc` against `generate_ddc_files.m`: equal files without noise (2 / 4 MHz, other carriers, long pulse off, phase codes, radar mode 2 with its transmit times and receive windows), equal clutter with fixed reflectivities, the same power of random clutter and noise, reproducible with any number of threads, the six targets generated in C detected by the C receiver |
+| `test_generate_ddc_c` | the C program `radar_generate_ddc` against `generate_ddc_files.m`: equal files without noise (2 / 4 MHz, other carriers, long pulse off, phase codes, radar mode 2 with its transmit times and receive windows), equal clutter with fixed reflectivities, the same power of random clutter and noise, reproducible with any number of threads |
 | `test_mti_fir` | clutter filter option: the FIR file instead of [1 -2 1], CPI - (L - 1) outputs, deeper notch than the canceller, flat noise floor after the noise gain of every bin, one row for every stagger position or one row per position, invalid files refused, `mtiCoeffs` and `mtiType` exported |
-| `test_c_receiver(mode, ..., cfarMethod, cfarType, trackMethod, radarMode, overrides)` | the six-target scenario streamed over UDP to the C receiver (`radar_receiver_<os>/`) with the given PRF mode (`'fixed'`, `'staggered'`, `'scan2scan'`), CFAR window, detector, tracker, radar mode (default 1; 2: short pulse at 11 us, set receive windows) and further settings (`overrides`, e.g. a stagger pair, phase codes and a manual DDC record): its plots and track updates must match MATLAB; the recorded stream is replayed to check repeatability and speed |
+| `test_c_receiver` | stream the scenario over UDP to the Linux receiver and replay its recording. Both passes must receive the expected PRIs and produce header-only plot and track reports |
 | `test_modes` | radar modes: the defaults (modes 0, 1, 2, mode 0 active); another mode, all 8 modes 0 ... 7 set up, mode 7 with only the long pulse; invalid modes (more than 8, numbers above 7, the removed `subMode` / `singlePulse`) and phase-code chips shorter than a DDC sample refused; the scan-to-scan PRF (settings per PRF, schedule, header, a target in two scans); `cfg.cfar.maxPfa`; every mode file sets the same settings (the whole processing chain) and `radar_config.m` none; `apply_radar_mode` replaces changed settings; a mode of its own with another CFAR, tracker, model, Doppler window, stagger file, CPI and STC gives exactly these; mode 2: the DDC samples of the receive windows lie in them, the range cells follow from the windows and transmit times (no gap at the handover), the PRI header carries the windows, invalid windows refused, a simulation finds a target in each window at its true range and velocity; the Doppler windows (Hann, Blackman, rectangular) and their MTI notch widths; the manual DDC record (1800 samples from 0 us: sizes, first sample on the ADC grid, header, the same range cells, a simulation with a target in each window, invalid settings refused); code agility (every `codeIndex` of `availableCodes` selects its pair, default the first, more available pairs rebuild the default file with the first pairs unchanged, files of its own with one pair or pairs 2 and 7; a `codeIndex` not available, an available pair missing from the file, an invalid list and the removed `maxCodes` refused); stagger pairs (every `staggerSet` of `availableStaggerSets` selects its T and w with length(T) rows, default the first; an available pair missing, w without length(T) rows, an invalid list and the removed `maxStaggerSets` refused; a bad pair the mode may not use does not matter); the time-varying MTI weights (each output with the row of its oldest pulse, 32 dB less residue than [1 -2 1] on slow clutter); the rotation speed (every `rpm` of `availableRpm` sets the rotation rate and CPI length, default the first, every mode file sets both; an `rpm` not available and invalid lists refused) |
 
-Results of this revision (Octave 8.4, 4 vCPUs): `test_new_options`,
+### Historical reference results
+
+The following results were recorded with the earlier full-processing C receiver
+and MATLAB simulator (Octave 8.4, 4 vCPUs). Detection counts and DSP timings
+in this section describe those runs. `test_new_options`,
 `test_tracker_tomht` (every case; the C TOMHT tracker equals MATLAB in all
 16 runs), `test_generate_ddc_c`, `test_tracker`, `test_tracker_pmbm` (C
 equal), `test_setup`, `test_cfar`, `test_mti_fir`, `test_peak_interpolation`,
 `test_udp_stream`, `test_generate_ddc` pass; `test_c_receiver` (fixed PRF,
 EKF and TOMHT trackers): the C receiver gives exactly MATLAB's 6 plots and
-track updates; `ctest` (26 tests, Qt) passes in both CLion projects.
+track updates; `ctest` (26 tests, Qt) passed in the original projects.
 (`test_setup` and `test_cfar` compared the noise estimate also in the MTI
 notch bins, which the range-limited notch of the previous revision sets to
 0; they now skip those untested bins.)
@@ -1823,10 +1811,6 @@ that are not at a blind speed and in range, with no false confirmed track:
 | OS 2-D, osRank 0.9 | PMBM | 7 (5) | 18, 1 |
 | OS 2-D, osRank 0.75 | PMBM | 51 (5) | 82, 62 (the ripple of the eclipsed long-pulse echo of T2, see `cfg.cfar.osRank`) |
 
-In the C receiver (48 elements, Doppler/CFAR on every pulse) the CFAR with
-the pruning takes 3.1 ms per PRI with CA, 7.7 / 7.9 ms with GO / SO and
-5.0 ms with OS (one element: 0.22, 0.43, 0.42, 0.45 ms); see
-`radar_receiver_<os>/README.md`.
 
 `test_cfar` (MATLAB) measures the design Pfa (1e-3) within 10 % for all
 twelve detector/window pairs; the C test `cfar` gives every decision of

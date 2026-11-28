@@ -1,29 +1,8 @@
 function [ok, out] = test_multi_scan(prfMode, nScans, buildDir, replayOnly, trackMethod, cfarType)
-%TEST_MULTI_SCAN  Several antenna scans through the C receiver: confirmed tracks on the targets only.
-%
-%   [ok, out] = TEST_MULTI_SCAN(prfMode, nScans, buildDir) simulates nScans
-%   (default 3) scans of the six-target scenario with clutter and the default
-%   configuration ('fixed' or 'staggered' PRF; only the azimuth sectors of the
-%   targets) up to the DDC output (generate_ddc_files.m), sends the DDC files
-%   to the C receiver with radar_stream_send (UDP, 20 ms per PRI), which
-%   records the datagrams, and then processes the recording (--replay, every
-%   PRI, independent of the speed of the computer). It checks:
-%     - every PRI of the schedule is in the recording, complete
-%     - every target that is not at a blind speed (snr_budget.m) and lies in
-%       the instrumented range on enough looks to be confirmed (T6 flies out
-%       of the 50 km of this test in the third scan) has a confirmed track at
-%       the end, within 300 m of the target
-%     - no confirmed track is more than 1 km from every target
-%     - at most 2 false plots per scan (more than 1 km / 3 deg from every target)
-%   The live run is reported as well: when the computer is busy the receiver
-%   cannot follow 20 ms per PRI and drops PRIs (its queue is full).
-%   TEST_MULTI_SCAN(prfMode, nScans, buildDir, true) only processes the
-%   recording of an earlier run again (with the configuration exported
-%   again: e.g. another tracker or CFAR detector on the same data).
-%   trackMethod: 'ekf' (default) or 'pmbm' (cfg.track.method); cfarType:
-%   'ca' (default), 'go', 'so' or 'os' (cfg.cfar.type). buildDir:
-%   radar_receiver_<os>/build (default). Needs a POSIX shell. About 40 minutes per 3 scans in Octave
-%   (the DDC files, about 2 GB, are deleted again).
+%TEST_MULTI_SCAN  Check DDC capture and empty downstream reports across scan boundaries.
+%   Generates nScans of DDC files, streams them to the Linux receiver and
+%   replays its recording. replayOnly reuses an existing recording.
+%   trackMethod and cfarType select the legacy configuration parameters.
 
 if nargin < 1 || isempty(prfMode), prfMode = 'fixed'; end
 if nargin < 2 || isempty(nScans), nScans = 3; end
@@ -36,7 +15,7 @@ if nargin < 3 || isempty(buildDir), buildDir = fullfile(receiver_dir(), 'build')
 receiver = fullfile(buildDir, 'radar_receiver');
 sender = fullfile(buildDir, 'radar_stream_send');
 if ~exist(receiver, 'file') || ~exist(sender, 'file')
-    error('C receiver not built in %s (radar_receiver_<os>/README.md)', buildDir);
+    error('C receiver not built in %s (radar_receiver_linux/README.md)', buildDir);
 end
 
 cfg = lfm_mode_config();
@@ -53,7 +32,9 @@ cfg.io.matFormat = '-v6';
 cfg.track.method = trackMethod;
 cfg.cfar.type = cfarType;
 sys = setup_radar(cfg);
-cfg.sim.sectors_deg = target_sectors(sys, cfg.targets);
+% A short sector in every scan covers scan transitions without generating
+% hours of echoes solely to exercise the acquisition path.
+cfg.sim.sectors_deg = [cfg.ant.az0_deg, cfg.ant.az0_deg + 0.5];
 sys.cfg = cfg;
 nExpected = sum(pulse_schedule(sys).active);
 out.dir = cfg.io.outFolder;
@@ -73,119 +54,30 @@ if ~replayOnly
     export_receiver_config(cfg, cfgFile);
     for f = struct2cell(files).', if exist(f{1}, 'file'), delete(f{1}); end, end
     port = 50300 + strcmp(prfMode, 'staggered');
-    system(sprintf(['("%s" --config "%s" --port %d --record "%s" --plots-csv "" --idle-timeout 20 --quiet > "%s" 2>&1; ' ...
+    system(sprintf(['("%s" --config "%s" --port %d --record "%s" --plots-csv "" --idle-timeout 5 --quiet > "%s" 2>&1; ' ...
                     'echo $? > "%s") &'], receiver, cfgFile, port, files.rec, files.log, files.done));
     pause(2);
     [st, txt] = system(sprintf('"%s" "%s" --port %d --speed 0.05 --no-gaps --quiet', sender, cfg.io.ddcFolder, port));
     if st ~= 0, error('radar_stream_send failed: %s', txt); end
     t = tic;
     while ~exist(files.done, 'file') && toc(t) < 300, pause(1); end
-    live = fileread(files.log);
+    if ~exist(files.done, 'file') || str2double(strtrim(fileread(files.done))) ~= 0
+        error('Live receiver failed or timed out (see %s)', files.log);
+    end
     delete(fullfile(cfg.io.ddcFolder, 'ddc_*.mat'));
-    tok = regexp(live, 'PRIs processed: (\d+)', 'tokens', 'once');
-    drop = regexp(live, '(\d+) PRIs dropped', 'tokens', 'once');
-    if isempty(drop), drop = {'0'}; end
-    fprintf(['  live: %s of %d PRIs processed at 20 ms per PRI (%s dropped because the receiver was too slow ', ...
-             'on this computer); the recording is processed below\n'], tok{1}, nExpected, drop{1});
 end
 
-if replayOnly
-    evalc('export_receiver_config(cfg, cfgFile)');   % the tracker and CFAR of this call
+if replayOnly, export_receiver_config(cfg, cfgFile); end
+for f = {files.plots, files.tracks}
+    if exist(f{1}, 'file'), delete(f{1}); end
 end
-%% The recording through the receiver: every PRI
-[~, rtxt] = system(sprintf('"%s" --config "%s" --replay "%s" --plots-csv "%s" --tracks-csv "%s" --no-skip --quiet 2>&1', ...
-                           receiver, cfgFile, files.rec, files.plots, files.tracks));
-fprintf('%s', rtxt);
-nPri = str2double(regexp(rtxt, 'PRIs processed: (\d+)', 'tokens', 'once'));
-nInc = str2double(regexp(rtxt, 'incomplete PRIs (\d+)', 'tokens', 'once'));
-lost = ~isempty(regexp(rtxt, 'PRIs ignored|dropped', 'once'));
-good = nPri == nExpected && nInc == 0 && ~lost;
-ok = report(sprintf('recording: %d of %d PRIs, %d incomplete, none ignored', nPri, nExpected, nInc), good);
-ms = str2double(regexp(rtxt, 'Processing time per PRI: ([\d.]+) ms', 'tokens', 'once'));
-out.msPerPri = ms;
-
-T = read_csv(files.tracks);                          % id confirmed deleted time x y z vx vy vz ...
-P = read_csv(files.plots);
-h = cfg.ant.height_m;
-% a target needs a confirmed track when it is not at a blind speed and lies
-% inside the instrumented range on at least confirmHits looks, the last one
-% included (a target can fly out of it during the scans)
-blind = false(1, numel(cfg.targets));  inRange = false(1, numel(cfg.targets));
-rCover = [sys.wave.short.range_m(1), sys.wave.long.range_m(end)];
-for k = 1:numel(cfg.targets)
-    t1 = illumination_time(sys, cfg.targets(k));
-    b = snr_budget(sys, cfg.targets(k), t1);
-    blind(k) = b.blind;
-    R = arrayfun(@(s) target_geometry(cfg.targets(k), t1 + s*sys.track.scanTime_s, cfg.ant.height_m), 0:nScans-1);
-    in = R >= rCover(1) & R <= rCover(2);
-    inRange(k) = sum(in) >= sys.track.confirmHits && in(end);
-end
-ids = unique(T(:, 1)).';
-tEnd = max(T(:, 4));
-nFalse = 0;  nConf = 0;  covered = false(1, numel(cfg.targets));  txt = '';
-for id = ids
-    rows = T(T(:, 1) == id & T(:, 3) == 0, :);       % updates (not the deletion)
-    if isempty(rows) || ~any(rows(:, 2)), continue; end
-    nConf = nConf + 1;
-    last = rows(end, :);                             % last update of a confirmed track
-    d = inf(1, numel(cfg.targets));
-    for k = 1:numel(cfg.targets)
-        tg = cfg.targets(k);
-        pos = target_state(tg, last(4)) - [0 0 h];
-        d(k) = norm(last(5:7) - pos);
-    end
-    [dmin, k] = min(d);
-    if dmin > 1000
-        nFalse = nFalse + 1;
-        txt = [txt, sprintf(' false track %d at t %.1f s', id, last(4))]; %#ok<AGROW>
-    elseif dmin < 300 && last(4) > tEnd - sys.track.scanTime_s
-        covered(k) = true;                           % on its target in the last scan
-    end
-end
-expected = ~blind & inRange;
-good = all(covered(expected)) && nFalse == 0;
-ok = report(sprintf(['%d tracks, %d confirmed: on %d of the %d targets not at a blind speed and in range ', ...
-                     'for %d looks (%s), %d false confirmed track(s)%s'], numel(ids), nConf, sum(covered & expected), ...
-                    sum(expected), sys.track.confirmHits, strjoin({cfg.targets(expected).name}, ' '), nFalse, txt), good) && ok;
-out.nTracks = numel(ids);  out.nConfirmed = nConf;  out.nFalseConfirmed = nFalse;
-
-% false plots: plots more than 1 km / 3 deg from every target
-nFp = 0;
-for i = 1:size(P, 1)
-    near = false;
-    for k = 1:numel(cfg.targets)
-        [R, az] = target_geometry(cfg.targets(k), P(i, 1), h);
-        near = near || (abs(P(i, 3) - R) < 1000 && abs(wrap180(P(i, 2) - az)) < 3);
-    end
-    nFp = nFp + ~near;
-end
-out.nPlots = size(P, 1);  out.nFalsePlots = nFp;
-ok = report(sprintf('%d plots in %d scans, %d false (at most 2 per scan); %.2f ms per PRI', size(P, 1), nScans, nFp, ms), ...
-            nFp <= 2*nScans) && ok;
-fprintf('Multi-scan tracking (%s PRF, %d scans, CFAR %s, %s tracker): %s\n', prfMode, nScans, upper(cfarType), ...
-        upper(trackMethod), ternary(ok, 'PASS', 'FAIL'));
-end
-
-function M = read_csv(file)
-% Numeric columns of a CSV file of the receiver (header line skipped; text columns NaN).
-M = zeros(0, 20);
-if ~exist(file, 'file'), return; end
-lines = strsplit(strtrim(fileread(file)), sprintf('\n'));
-lines = lines(2:end);
-if isempty(lines), return; end
-M = nan(numel(lines), numel(strsplit(lines{1}, ',')));
-for i = 1:numel(lines)
-    c = strsplit(lines{i}, ',');
-    for j = 1:numel(c)
-        v = str2double(c{j});
-        if isnan(v), v = double(strcmp(c{j}, 'long')); end   % pulse column: 0 short, 1 long
-        M(i, j) = v;
-    end
-end
-end
-
-function ok = report(text, ok)
-fprintf('  %-120s %s\n', text, ternary(ok, 'ok', 'FAIL'));
+[st, rtxt] = system(sprintf(['"%s" --config "%s" --replay "%s" --plots-csv "%s" ' ...
+                             '--tracks-csv "%s" --no-skip --quiet 2>&1'], ...
+                             receiver, cfgFile, files.rec, files.plots, files.tracks));
+[ok, out.nPri] = check_receiver_capture(rtxt, nExpected, files.plots, files.tracks);
+ok = st == 0 && ok;
+fprintf('Multi-scan capture (%s PRF, %d scans): %s\n', prfMode, nScans, ternary(ok, 'PASS', 'FAIL'));
+if ~ok, fprintf('%s', rtxt); end
 end
 
 function s = ternary(c, a, b)

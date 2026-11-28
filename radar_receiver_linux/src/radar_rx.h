@@ -2,14 +2,14 @@
  * radar_rx.h - public types and functions of the radar receiver.
  *
  * The receiver gets the signed 16-bit DDC output of every PRI over UDP (sent by
- * the MATLAB simulator, see ../README.md for the packet format), and runs the
- * processing chain of the MATLAB simulator: DBF, matched filter, CPI buffers,
- * MTI, Doppler, 2-D CFAR, pruning and plot extraction. Plots can be shown on a
- * Qt PPI and the CFAR detections can be sent over a serial port.
+ * the MATLAB simulator, see ../README.md for the packet format) and copies
+ * the selected channels and sub-pulses into DBF input memory. The extractor
+ * and tracker receive empty measurement lists. The Qt PPI, board controls
+ * and serial output interfaces are retained.
  *
  * All quantities that MATLAB derives (DBF matrix, matched filters, axes, CPI
- * length, CFAR factor, ...) are read from a configuration file written by
- * export_receiver_config.m, so both implementations use the same numbers.
+ * length, CFAR factor, ...) remain available in the configuration file
+ * written by export_receiver_config.m.
  */
 #ifndef RADAR_RX_H
 #define RADAR_RX_H
@@ -446,7 +446,7 @@ typedef struct {
 } BlockOutput;
 
 typedef struct {
-    /* called for the pruned CFAR detections of every CPI update (n may be 0) */
+    /* called with NULL and n = 0 for each enabled pulse on each extraction update */
     void (*detections)(void *user, int pulse, const Detection *dets, int n);
     /* called for every new plot */
     void (*plot)(void *user, const Detection *plot);
@@ -455,12 +455,9 @@ typedef struct {
     void *user;
     /* called for every track update and deletion (tracking enabled in the configuration) */
     void (*track)(void *user, const Track *track);
-    /* called once per PRI with the profile of processor_set_profile(): row[nBins], range
-     * bins of dR_m from 0 (0 = no sample in the bin) */
+    /* Compatibility slots for DSP outputs; unused by the capture-only receiver. */
     void (*profile)(void *user, int kind, const float *row, int nBins, double dR_m, double az_deg, double time_s);
-    /* called with the range-Doppler map of processor_set_rdmap() */
     void (*rdmap)(void *user, const RdMap *map);
-    /* called with the block outputs of processor_set_log() (logging) */
     void (*block)(void *user, const BlockOutput *out);
 } ProcessorCallbacks;
 
@@ -481,36 +478,38 @@ typedef struct {
     uint64_t prfSwitches; /* scan-to-scan PRF: changes of the PRF (CPIs restarted)    */
 } ProcessorTiming;     /* accumulated times */
 
+/* Latest accepted PRI at the DBF input, one view per enabled sub-pulse.
+ * Real and imaginary samples are planar [DBF channel][sub-pulse sample].
+ * The receive-window padding is zero; channel order follows cfg->chDbf. */
+typedef struct {
+    int nChannels, nSamples;
+    uint32_t pulseNumber;
+    const float *re, *im;
+} DbfInput;
+
 typedef struct Processor Processor;
 Processor *processor_create(const RadarConfig *cfg, int nThreads);
 void processor_process(Processor *p, const PriData *pri, const ProcessorCallbacks *cb);
+/* Read on the processing thread. Returns 1 with a borrowed view valid until the
+ * next accepted PRI or destruction, or 0 if no capture exists for this pulse. */
+int processor_dbf_input(const Processor *p, int pulse, DbfInput *out);
 void processor_flush(Processor *p, const ProcessorCallbacks *cb);   /* close all open plots */
-/* enabled = 0: the next PRIs get only the fast-time processing and the MTI
- * (so the CPI buffers stay complete), their Doppler/CFAR/extraction updates
- * are skipped. Used by the input loop when it falls behind the stream. */
+/* Overload control can skip extraction ticks; every valid PRI is still captured. */
 void processor_set_slow_time(Processor *p, int enabled);
-/* Profile of one beam (0-based) for the display, every PRI: kind PROFILE_DBF,
- * PROFILE_SLC (only with the SLC), PROFILE_MF or PROFILE_NONE (default: nothing is computed). */
+/* Compatibility controls. The capture-only receiver emits no DSP outputs. */
 void processor_set_profile(Processor *p, int kind, int beam);
-/* Range-Doppler map of one beam (0-based) for the display: enabled = 0
- * (default) computes nothing; else it is handed to the callback after the
- * CPI updates of a PRI, at most every minPeriod_s seconds. */
 void processor_set_rdmap(Processor *p, int enabled, int beam, double minPeriod_s);
-/* Block outputs handed to the block callback (logging): mask of LOG_DBF, LOG_SLC, LOG_MF, LOG_DOPPLER
- * (0 = none, the default). */
 void processor_set_log(Processor *p, int mask);
-/* CFAR threshold factor (of the configured detector) used from the next
- * CPI update on (starts at cfg->alpha). threshold [dB] = 10*log10(alpha).
- * Call from the processing thread. */
+/* CFAR factor retained for configuration, display and log metadata. */
 void   processor_set_cfar_alpha(Processor *p, double alpha);
 double processor_cfar_alpha(const Processor *p);
 /* False alarm probability of the configured CFAR detector (cfg->cfarType,
- * window, nLooks) with factor alpha (cfar.c, as cfar_pfa.m; the inverse of
+ * window, nLooks) with factor alpha (cfar_settings.c, as cfar_pfa.m; the inverse of
  * cfar_alpha.m): CA I(1/(1 + alpha/nTrain); nTrain*nLooks, nLooks), GO, SO
  * and OS by numerical integration. NaN if nLooks <= 0. */
 double cfar_pfa(const RadarConfig *cfg, double alpha);
 void processor_timing(const Processor *p, ProcessorTiming *t);
-int  processor_threads(const Processor *p);    /* processing threads (OpenMP team size) */
+int  processor_threads(const Processor *p);    /* one capture thread */
 void processor_destroy(Processor *p);
 
 /* ------------------------------------------------------------------------ */
@@ -553,7 +552,6 @@ Logger *logger_start(const char *folder, const char *name, int mask, const Radar
                      char *err, size_t errLen);
 void logger_note(Logger *L, const char *text);
 void logger_begin_pri(Logger *L, const PriData *pri);
-void logger_block(Logger *L, const BlockOutput *out);
 void logger_detections(Logger *L, const Detection *dets, int n);
 void logger_plot(Logger *L, const Detection *plot);
 void logger_end_pri(Logger *L);
@@ -561,32 +559,6 @@ void logger_stats(Logger *L, LoggerStats *s);
 const char *logger_dir(const Logger *L);
 int  logger_mask(const Logger *L);
 void logger_stop(Logger *L, LoggerStats *final);
-/* Runs fn(arg) when the writer has written every queued file, while it cannot start the next one
- * (a change of the configuration the logger reads, e.g. a new radar mode). L NULL: fn(arg) now. */
-void logger_when_idle(Logger *L, void (*fn)(void *), void *arg);   /* final: the statistics at the end (may be NULL) */
-
-/* ------------------------------------------------------------------------ */
-/* Raw video of the PPI (video.c)                                            */
-/* ------------------------------------------------------------------------ */
-
-/* The DDC output of a PRI averaged non-coherently over the DBF elements (mean of
- * I^2 + Q^2), the receive intervals of the short pulse (up to the first range
- * cell of the long pulse) and of the long pulse joined, in range bins of
- * c / (2 fsOut) from 0 to maxRange_m (as ppi_video_add.m). */
-typedef struct {
-    int     nBins;        /* range bins: bin b is b*dR_m ... (b+1)*dR_m           */
-    double  dR_m;         /* range per DDC sample                                  */
-    int     nSamples;     /* DDC samples of the joined video                       */
-    int    *sample;       /* [nSamples] DDC sample index (0-based)                 */
-    int    *bin;          /* [nSamples] its range bin                              */
-    float  *binInv;       /* [nBins] 1 / (samples x channels) of the bin, 0 = none */
-    float  *acc;          /* work buffer [nSamples]                                */
-    int     nCh;          /* channels averaged: the DBF elements                   */
-    int    *ch;           /* [nCh] their channel numbers (0-based)                  */
-} VideoLayout;
-int  video_layout_init(VideoLayout *v, const RadarConfig *cfg, double maxRange_m);   /* 0 on success */
-void video_row(const VideoLayout *v, const PriData *pri, float *row);              /* row[nBins] */
-void video_layout_free(VideoLayout *v);
 
 /* ------------------------------------------------------------------------ */
 /* Serial output of the CFAR detections (serial_out.c)                       */
@@ -663,7 +635,7 @@ void ppi_post_profile(int kind, const float *row, int nBins, double dR_m, double
 int  ppi_rdmap_wanted(int *beam);
 void ppi_post_rdmap(const RdMap *map);
 /* Raw video (display mode PPI_SHOW_VIDEO): ppi_video_wanted() is 1 while the
- * PPI shows the video (the worker then computes it, video.c); ppi_post_video()
+ * PPI shows the video; ppi_post_video()
  * hands the video of one PRI (row[nBins], range bins of dR_m from 0, the mean
  * power of nAvg complex samples: the receive elements) to the PPI, which keeps
  * the newest data of every azimuth bin (0.25 deg). nAvg sets the noise floor:

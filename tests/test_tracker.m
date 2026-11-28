@@ -33,7 +33,7 @@ function ok = test_tracker()
 %      the gate both have a track; with it the slow track is deleted at its
 %      second update (a track with one update is kept: its velocity is not
 %      measured yet), the fast one is kept (as the C test_tracker).
-%   When the C receiver is built, radar_receiver_<os>/build/test_tracker runs the
+%   When the C receiver is built, radar_receiver_linux/build/test_tracker runs the
 %   C tracker on the plots of case 1: every track update must match MATLAB.
 
 root = fileparts(fileparts(mfilename('fullpath')));

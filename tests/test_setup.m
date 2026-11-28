@@ -79,11 +79,11 @@ ok = report(sprintf('30 us long pulse: short pulse %d range cells (CFAR window %
                     ws.nRange, 2*oR + 1, ws.testIdx), good) && ok;
 fc = [tempname() '.bin'];
 evalc('export_receiver_config(c, fc)');
-bin = fullfile(receiver_dir(), 'build', 'test_cfar');
+bin = fullfile(receiver_dir(), 'build', 'test_core');
 if ispc, bin = [bin '.exe']; end
 if exist(bin, 'file')                                  % the C receiver accepts the configuration
     [status, out] = system(sprintf('"%s" "%s"', bin, fc));
-    ok = report('the C receiver loads it and its CFAR agrees with direct sums (test_cfar)', status == 0) && ok;
+    ok = report('the capture-only C receiver accepts the configuration (test_core)', status == 0) && ok;
     if status ~= 0, fprintf('%s', out); end
 end
 delete(fc);

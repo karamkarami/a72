@@ -12,8 +12,8 @@
  *   - the datagrams of a PRI, replayed through udp_input.c, give back the
  *     same PRI (the receiver accepts them),
  *   - errors: not a MAT-file, -v7.3, big-endian, truncated, missing variables,
- *   - (--log CONFIG) the logging of the receiver (logger.c): a log of every block over a
- *     CPI, the files counted and read back (the DDC files as the replay reads them).
+ *   - (--log CONFIG) the logging of the receiver (logger.c): raw DDC and empty detections read
+ *     back after a CPI, including when derived block logging is requested.
  *
  * Prints PASS or FAIL and returns 0 on success.
  */
@@ -432,11 +432,11 @@ static int check_generated(const char *folder, int nCh)
 }
 
 /* ------------------------------------------------------------------------ */
-/* Logging of the receiver (logger.c): the files of every block, read back   */
+/* Raw DDC capture logs, empty detection records and saved settings.        */
 /* ------------------------------------------------------------------------ */
 
-typedef struct { Logger *log; int nDet, nPlot; } LogSink;
-static void log_block(void *u, const BlockOutput *o) { logger_block(((LogSink *)u)->log, o); }
+typedef struct { Logger *log; int nDet, nPlot, nBlock; } LogSink;
+static void log_block(void *u, const BlockOutput *o) { (void)o; ((LogSink *)u)->nBlock++; }
 static void log_dets(void *u, int pulse, const Detection *d, int n) { (void)pulse; logger_detections(((LogSink *)u)->log, d, n); ((LogSink *)u)->nDet += n; }
 static void log_plot(void *u, const Detection *p) { logger_plot(((LogSink *)u)->log, p); ((LogSink *)u)->nPlot++; }
 
@@ -457,10 +457,10 @@ static void test_log(const char *configPath)
     if (radar_config_load(configPath, &cfg, err, sizeof err) != 0) { printf("configuration: %s\n", err); g_failures++; return; }
     Processor *proc = processor_create(&cfg, 1);
     CHECK(proc != NULL);
-    if (!proc) return;
+    if (!proc) { radar_config_free(&cfg); return; }
     make_dir("test_log_dir");
-    const int mask = LOG_DDC | LOG_DBF | LOG_MF | LOG_DOPPLER | LOG_DETECTION;
-    LogSink sink = { NULL, 0, 0 };
+    const int mask = LOG_BLOCKS;
+    LogSink sink = {0};
     sink.log = logger_start("test_log_dir", "run", mask, &cfg, NULL, err, sizeof err);
     CHECK(sink.log != NULL);
     if (!sink.log) { printf("logger_start: %s\n", err); processor_destroy(proc); radar_config_free(&cfg); return; }
@@ -496,8 +496,8 @@ static void test_log(const char *configPath)
     logger_note(sink.log, "CFAR threshold 12.00 dB -> 13.00 dB");
     LoggerStats st;
     logger_stop(sink.log, &st);
-    const int updates = nPri - cfg.cpiLength + 1;
-    const uint64_t expFiles = 4u * (uint64_t)nPri + (uint64_t)updates;   /* ddc, dbf, mf, detection + doppler */
+    CHECK(!sink.nBlock && !sink.nDet && !sink.nPlot);
+    const uint64_t expFiles = 2u * (uint64_t)nPri;   /* DDC and empty detection records */
     printf("log: %llu PRIs, %llu files, %.2f MB, %llu dropped, %llu errors (expected %llu files)\n",
            (unsigned long long)st.pris, (unsigned long long)st.files, st.bytes / 1e6, (unsigned long long)st.dropped,
            (unsigned long long)st.errors, (unsigned long long)expFiles);
@@ -513,34 +513,12 @@ static void test_log(const char *configPath)
     CHECK(p.nSamples > 0 && memcmp(p.iq, pri.iq, sizeof(int16_t) * 2 * (size_t)cfg.nCh * cfg.nDdc) == 0);
     CHECK(fabs(p.pri_s - 1e-3) < 1e-9 && fabs(p.time_s - (2.0 + (nPri - 1) * 1e-3)) < 1e-9);
     ddc_free(&p);
-    /* the other blocks: sizes of the variables */
-    const int tp = cfg.pulse[PULSE_LONG].enable ? PULSE_LONG : PULSE_SHORT;
-    const char *pn = tp == PULSE_LONG ? "long" : "short";
-    const PulseConfig *pc = &cfg.pulse[tp];
     MatFile m;
-    snprintf(path, sizeof path, "test_log_dir/run/dbf/dbf_%07u.mat", 500u);
-    CHECK(mat_load(path, &m, err, sizeof err) == 0);
-    const MatVar *v = mat_get(&m, pn);
-    CHECK(v && v->im && (int)v->rows == cfg.nBeams && (int)v->cols == pc->ddcCount && mat_get(&m, "hdr"));
-    mat_free(&m);
-    snprintf(path, sizeof path, "test_log_dir/run/mf/mf_%07u.mat", 500u);
-    CHECK(mat_load(path, &m, err, sizeof err) == 0);
-    v = mat_get(&m, pn);
-    CHECK(v && v->im && (int)v->rows == cfg.nBeams && (int)v->cols == pc->nRange);
-    v = mat_get(&m, tp == PULSE_LONG ? "longRange_m" : "shortRange_m");
-    CHECK(v && (int)v->numel == pc->nRange && fabs(v->re[0] - pc->range_m[0]) < 1e-9);
-    mat_free(&m);
-    snprintf(path, sizeof path, "test_log_dir/run/doppler/doppler_%07u.mat", (unsigned)(500 + nPri - 1));
-    CHECK(mat_load(path, &m, err, sizeof err) == 0);
-    v = mat_get(&m, pn);
-    CHECK(v && !v->im && (int)v->rows == cfg.nBeams && (int)v->cols == pc->nRange * cfg.nfft);
-    v = mat_get(&m, "f_Hz");
-    CHECK(v && (int)v->numel == cfg.nfft);
-    mat_free(&m);
     snprintf(path, sizeof path, "test_log_dir/run/detection/detection_%07u.mat", (unsigned)(500 + nPri - 1));
     CHECK(mat_load(path, &m, err, sizeof err) == 0);
-    v = mat_get(&m, "dets");
-    CHECK(v && v->cols == 13 && mat_get(&m, "plots") && mat_get(&m, "columns"));
+    const MatVar *dets = mat_get(&m, "dets"), *plots = mat_get(&m, "plots");
+    CHECK(dets && dets->rows == 0 && dets->cols == 13);
+    CHECK(plots && plots->rows == 0 && plots->cols == 13 && mat_get(&m, "columns"));
     mat_free(&m);
     /* the settings at the start (struct params) and the change noted during the log */
     CHECK(mat_load("test_log_dir/run/radar_parameters.mat", &m, err, sizeof err) == 0);
@@ -554,8 +532,6 @@ static void test_log(const char *configPath)
         text[n] = 0;
         CHECK(strstr(text, "changes during the log:") && strstr(text, "CFAR threshold 12.00 dB -> 13.00 dB"));
     }
-    printf("log files read back: DDC (replayable), DBF, MF, Doppler, detections (%d in the CPI updates), "
-           "radar_parameters.mat, log_info.txt\n", sink.nDet);
     free(pri.iq);
     processor_destroy(proc);
     radar_config_free(&cfg);

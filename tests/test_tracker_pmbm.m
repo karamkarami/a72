@@ -42,7 +42,7 @@ function ok = test_tracker_pmbm(method)
 %      scans, 10 false plots per scan, fixed PRF. Every target detected in at
 %      least the last 3 scans ends with a confirmed track on it, there is no
 %      false confirmed track; C11 - C13 also with the EKF for comparison.
-%   When the C receiver is built (radar_receiver_<os>/build/test_tracker), the
+%   When the C receiver is built (radar_receiver_linux/build/test_tracker), the
 %   C PMBM tracker (tracker_pmbm.c) runs on the same calls of every PMBM case:
 %   every track update must match MATLAB (plot, track number, confirmation,
 %   updates, state).
@@ -475,7 +475,7 @@ calls(end+1, :) = [tEnd + 0.1, 1, NaN NaN NaN NaN NaN];
 end
 
 function ok = compare_with_c(cfg, calls, log)
-% The C tracker (radar_receiver_<os>/build/test_tracker, tracker_pmbm.c) on the
+% The C tracker (radar_receiver_linux/build/test_tracker, tracker_pmbm.c) on the
 % same calls: every track update must match the MATLAB log (when built).
 ok = true;
 bin = fullfile(receiver_dir(), 'build', 'test_tracker');

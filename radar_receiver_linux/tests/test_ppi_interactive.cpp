@@ -303,6 +303,9 @@ int main(int argc, char **argv)
         wd.modeBox()->setCurrentIndex(0);
     }
     {   /* the data tip in the window (in its tab page) is readable: text unlike its background */
+        /* Apply pending window activation/layout events before sending the hover.
+         * Qt dismisses tooltips when its active window changes. */
+        QApplication::processEvents();
         const Detection t = make_plot(25e3, 45.0, 2.0, 50.0, 20.0, PULSE_LONG, 777);
         ppi_post_antenna(45.0, 7.0, 1);
         ppi_post_plot(&t);
@@ -423,7 +426,7 @@ int main(int argc, char **argv)
     check(pw.trackCount() == 1 && pw.confirmedCount() == 0, "a deleted track disappears");
     pw.resetView();
 
-    /* raw video: rows of the worker (video.c) for 30 ... 70 deg, an echo at 30 km for 45 ... 55 deg */
+    /* raw video: injected display rows for 30 ... 70 deg, an echo at 30 km for 45 ... 55 deg */
     {
         win.modeBox()->setCurrentIndex(3);
         check(pw.displayMode() == DisplayMode::Video && ppi_video_wanted() == 1, "the box selects the video");
@@ -769,6 +772,9 @@ int main(int argc, char **argv)
         if (ffmpeg.isEmpty()) {
             std::printf("  (no ffmpeg on PATH: the screen recording is not tested)\n");
         } else {
+            const QSize originalSize = win.size();
+            win.resize(800, 600);    /* keep software encoding real-time on headless build hosts */
+            QApplication::processEvents();
             ppi_set_screen_record(nullptr, "lavfi:sine=frequency=440", 10);
             const QString dir = QDir::tempPath() + "/ppi_screen_test";
             QDir(dir).removeRecursively();
@@ -808,6 +814,7 @@ int main(int argc, char **argv)
                   QStringLiteral("screen_record.mp4: video %1 s, sound %2 s (%3)").arg(vDur).arg(aDur)
                       .arg(info.simplified()).toStdString().c_str());
             win.screenRecordBox()->setChecked(false);
+            win.resize(originalSize);
         }
         win.tabs()->setCurrentIndex(0);
     }

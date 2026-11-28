@@ -8,7 +8,7 @@ function info = swlog_to_ddc(logPath, outFolder, varargin)
 %     I, Q   int16 [nDdc x nChannels]  DDC output of the PRI (column = channel)
 %     hdr    header of the PRI (fields of src/pulse_header.m, see below)
 %   Default folder: output/ddc_pulses_<log name>. replay_ddc_udp.m and
-%   radar_receiver_<os>/build/radar_stream_send send these files to the
+%   radar_receiver_linux/build/radar_stream_send send these files to the
 %   receiver.
 %
 %   The log is read directly (no SwlogReader object needed), with the

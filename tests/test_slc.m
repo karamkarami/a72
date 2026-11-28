@@ -17,10 +17,8 @@ function ok = test_slc(quick)
 %   3) the C generator radar_generate_ddc (when built): the same jammer power (0.5 dB) and phase
 %      step (0.02 rad) as MATLAB; radar_live_sim (fidelity 'full' and 'fast', over UDP into the
 %      C receiver, which logs the DDC output): the same power (1 dB) and phase step
-%   4) the C receiver (when built) on the DDC files of run_radar_sim with the jammer: its logged
-%      DBF and SLC outputs equal those of MATLAB (DBF 1e-5, SLC 1e-3 relative) for QRD-SMI,
-%      QRD-RLS and NLMS, DBF of the elements 1 ... 44, SLC with 45 ... 48; its PPI modes: the
-%      profile of the SLC output exists only with the SLC
+%   4) with SLC enabled in the exported configuration, logged C receiver inputs
+%      match the original DDC samples; no DBF or SLC output files are produced
 %   5) DBF of the elements [3 10 17 40] and SLC with [1 48] in run_radar_sim (the selection by
 %      element number), the single-element main channel with an SLC (no DBF), the 'slc' display
 %      of the PPI only with the SLC
@@ -183,62 +181,44 @@ else
     fprintf('  radar_generate_ddc not built (%s): C generator checks skipped\n', gen);
 end
 
-%% 4) C receiver against MATLAB: DBF and SLC outputs
+%% 4) the receiver preserves raw DDC even with SLC configured
 recv = fullfile(build, ['radar_receiver' exeSfx]);
 send = fullfile(build, ['radar_stream_send' exeSfx]);
-c = radar_config();
-c.display.enable = false;  c.console.enable = false;  c.io.saveRaw = false;
-c.io.saveDdc = true;  c.io.outFolder = out;  c.io.ddcFolder = fullfile(out, 'ddc_pulses');
-c.sim.sectors_deg = [59.85 60.15];  c.targets = c.targets(1);
-c.rx.nChannelsUsedDbf = 1:44;  c.rx.nChannelsUsedSlc = 45:48;  c.slc.enable = true;  c.jammer.enable = true;
-if exist(c.io.ddcFolder, 'dir'), rmdir(c.io.ddcFolder, 's'); end
-run_radar_sim(c);
-f = dir(fullfile(c.io.ddcFolder, 'ddc_*.mat'));
 if exist(recv, 'file') && exist(send, 'file')
-    for m = 0:2
-        cm = c;  cm.slc.algorithm = names{m+1};
-        sysM = setup_radar(cm);
-        cfgFile = fullfile(out, 'slc_receiver.bin');
-        evalc('export_receiver_config(cm, cfgFile)');
-        logDir = fullfile(out, 'logs');  logName = names{m+1};
-        if exist(fullfile(logDir, logName), 'dir'), rmdir(fullfile(logDir, logName), 's'); end
-        port = 50381 + m;
-        system(sprintf(['("%s" --config "%s" --port %d --log-dir "%s" --log-name %s --log-blocks dbf,slc --threads 2 ' ...
-                        '--idle-timeout 3 --quiet > "%s" 2>&1) &'], recv, cfgFile, port, logDir, logName, ...
-                       fullfile(out, 'receiver.log')));
-        pause(2);
-        system(sprintf('"%s" "%s" --port %d --speed 0.2 --quiet', send, c.io.ddcFolder, port));
-        t0 = tic;
-        while toc(t0) < 30 && numel(dir(fullfile(logDir, logName, 'slc', 'slc_*.mat'))) < numel(f), pause(1); end
-        pause(5);                                               % (the receiver stops after 3 s without data)
-        st = struct('short', [], 'long', []);
-        errD = 0;  errS = 0;  nCmp = 0;
-        for k = 1:numel(f)
-            d = load(fullfile(c.io.ddcFolder, f(k).name));
-            lf = fullfile(logDir, logName, 'slc', sprintf('slc_%07d.mat', d.hdr.pulseNumber));
-            df = fullfile(logDir, logName, 'dbf', sprintf('dbf_%07d.mat', d.hdr.pulseNumber));
-            bb = complex(single(d.I(:, sysM.chDbf)), single(d.Q(:, sysM.chDbf)));
-            bbAux = complex(single(d.I(:, sysM.slc.ch)), single(d.Q(:, sysM.slc.ch)));
-            for p = {'short', 'long'}
-                wv = sysM.wave.(p{1});
-                bm = digital_beamforming(ddc_segment(bb, wv), sysM.dbf.W);
-                mainTrain = digital_beamforming(bb(wv.slcTrainIdx, :), sysM.dbf.W);
-                [y, st.(p{1})] = sidelobe_canceller(st.(p{1}), bm, ddc_segment(bbAux, wv).', mainTrain, ...
-                                                    bbAux(wv.slcTrainIdx, :).', sysM.slc);
-                if exist(lf, 'file') && exist(df, 'file')
-                    L = load(lf);  D = load(df);
-                    errD = max(errD, norm(double(D.(p{1})(:)) - double(bm(:))) / norm(double(bm(:))));
-                    errS = max(errS, norm(double(L.(p{1})(:)) - double(y(:))) / norm(double(y(:))));
-                    nCmp = nCmp + 1;
-                end
-            end
-        end
-        ok = check(nCmp == 2*numel(f) && errD < 1e-5 && errS < 1e-3, ...
-                   sprintf('C receiver = MATLAB, %s: %d of %d sub-pulse outputs, DBF %.1e, SLC %.1e relative', ...
-                           upper(names{m+1}), nCmp, 2*numel(f), errD, errS)) && ok;
+    c = radar_config();
+    c.display.enable = false;  c.console.enable = false;  c.io.saveRaw = false;
+    c.io.ddcFolder = fullfile(out, 'ddc_pulses');
+    c.sim.sectors_deg = [59.85 60.15];  c.targets = c.targets(1);
+    c.rx.nChannelsUsedDbf = 1:44;  c.rx.nChannelsUsedSlc = 45:48;  c.slc.enable = true;
+    if exist(c.io.ddcFolder, 'dir'), rmdir(c.io.ddcFolder, 's'); end
+    generate_ddc_files(c, 0);
+    files = dir(fullfile(c.io.ddcFolder, 'ddc_*.mat'));
+    cfgFile = fullfile(out, 'slc_receiver.bin');
+    export_receiver_config(c, cfgFile);
+    logDir = fullfile(out, 'logs');  logName = 'slc_capture';
+    dest = fullfile(logDir, logName);
+    if exist(dest, 'dir'), rmdir(dest, 's'); end
+    done = fullfile(out, 'capture.done');
+    if exist(done, 'file'), delete(done); end
+    port = 50381;
+    system(sprintf(['("%s" --config "%s" --port %d --log-dir "%s" --log-name %s --log-blocks ddc,dbf,slc ' ...
+                    '--plots-csv "" --idle-timeout 3 --quiet > "%s" 2>&1; echo $? > "%s") &'], ...
+                    recv, cfgFile, port, logDir, logName, fullfile(out, 'receiver.log'), done));
+    pause(2);
+    status = system(sprintf('"%s" "%s" --port %d --speed 0.2 --quiet', send, c.io.ddcFolder, port));
+    t0 = tic;
+    while ~exist(done, 'file') && toc(t0) < 30, pause(1); end
+    copies = dir(fullfile(dest, 'ddc', 'ddc_*.mat'));
+    good = status == 0 && exist(done, 'file') == 2 && str2double(strtrim(fileread(done))) == 0 && ...
+           ~isempty(files) && numel(files) == numel(copies);
+    for k = 1:numel(files)
+        if ~good, break; end
+        d = load(fullfile(c.io.ddcFolder, files(k).name));
+        saved = load(fullfile(dest, 'ddc', sprintf('ddc_%07d.mat', d.hdr.pulseNumber)));
+        good = isequal(saved.I, d.I) && isequal(saved.Q, d.Q) && saved.hdr.pulseNumber == d.hdr.pulseNumber;
     end
-else
-    fprintf('  radar_receiver / radar_stream_send not built: C receiver comparison skipped\n');
+    good = good && isempty(dir(fullfile(dest, 'dbf', '*.mat'))) && isempty(dir(fullfile(dest, 'slc', '*.mat')));
+    ok = check(good, 'SLC-enabled configuration captures the original DDC and emits no DBF or SLC data') && ok;
 end
 
 %% 5) element selection, single main element, PPI modes
