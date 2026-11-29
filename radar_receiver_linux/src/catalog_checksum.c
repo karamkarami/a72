@@ -1,4 +1,5 @@
 #include "catalog_checksum.h"
+#include "../config/catalog_numeric.h"
 
 #include <limits.h>
 #include <math.h>
@@ -30,7 +31,8 @@ static void value(Checksum *sum, const RadarCatalogValue *v)
     byte(sum, v->kind);
     if (v->kind == RADAR_NUMBER || v->kind == RADAR_CELL) {
         if (v->rows < 0 || v->cols < 0 || (v->rows && v->cols > INT_MAX / v->rows) ||
-            (v->rows && v->cols && (v->kind == RADAR_NUMBER ? !v->numbers : !v->items))) {
+            (v->kind == RADAR_NUMBER ? !radar_numbers_valid(&v->numbers, (size_t)v->rows * v->cols)
+                                     : v->rows && v->cols && !v->items)) {
             sum->invalid = 1;
             return;
         }
@@ -41,7 +43,8 @@ static void value(Checksum *sum, const RadarCatalogValue *v)
                 value(sum, &v->items[i]);
             } else {
                 uint64_t bits = UINT64_C(0x7ff8000000000000);
-                if (!isnan(v->numbers[i])) memcpy(&bits, &v->numbers[i], sizeof bits);
+                const double number = radar_number_at(&v->numbers, i);
+                if (!isnan(number)) memcpy(&bits, &number, sizeof bits);
                 integer(sum, bits, 8);
             }
         }

@@ -3,6 +3,13 @@
 
 #include "../config/catalog_types.h"
 
+/* Working representation for the binary interchange format and existing decoder. */
+typedef struct {
+    char name[33];
+    uint32_t isComplex, rows, cols;
+    const double *data;
+} RadarConfigRecord;
+
 struct RadarConfig;
 
 /* The returned configuration owns its arrays, independently of the source records. */

@@ -3,6 +3,7 @@
 
 #include <stdio.h>
 #include "mfile.h"
+#include "../src/config_records.h"
 
 typedef struct {
     int number;

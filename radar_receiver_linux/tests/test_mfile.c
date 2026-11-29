@@ -6,6 +6,9 @@
  * statements, unevaluated MATLAB functions and the error messages.
  */
 #include "mfile.h"
+#include "../src/catalog_checksum.h"
+
+#include <float.h>
 
 #include <math.h>
 #include <stdio.h>
@@ -75,6 +78,13 @@ static void test_native_catalog(void)
     CHECK(!radar_catalog_eval_from(&catalog, invalidMatrix, 1, err, sizeof err) && strstr(err, "dimensions"));
     const char *truncated[] = {"cfg.demo.bad = [2; 3 "};
     CHECK(!radar_catalog_eval_from(&catalog, truncated, 1, err, sizeof err) && err[0]);
+    const RadarCatalogField invalidScale = {"demo.bad", {.kind = RADAR_NUMBER, .rows = 1, .cols = 1,
+        .numbers = {RADAR_I16, DBL_MAX_EXP - 1, 1, (const int16_t[]){4}}}};
+    RadarCatalog malformed = catalog;
+    malformed.general = (RadarCatalogGroup){.count = 1, .fields = &invalidScale};
+    malformed.general.checksum = radar_catalog_checksum(&malformed.general);
+    CHECK(!radar_catalog_group_current(&malformed.general));
+    CHECK(!radar_catalog_eval_from(&malformed, NULL, 0, err, sizeof err) && strstr(err, "invalid fields"));
     catalog.activeName = "wrong";
     CHECK(!radar_catalog_eval_from(&catalog, NULL, 0, err, sizeof err) && strstr(err, "activeName"));
 }

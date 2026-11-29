@@ -1,7 +1,9 @@
 /* Serialize the resolved C configuration, including every available mode. */
 #include "catalog_write.h"
+#include "../config/catalog_numeric.h"
 #include "../src/catalog_checksum.h"
 
+#include <inttypes.h>
 #include <math.h>
 #include <stdlib.h>
 #include <string.h>
@@ -43,13 +45,35 @@ static void put_number(FILE *f, double d)
     else fprintf(f, "%.17g", d);
 }
 
-static void put_numbers(FILE *f, const double *v, size_t n)
+/* C integer literals cannot spell INT64_MIN by putting a unary minus in
+ * front of 2^63. The stdint macro represents that one coefficient exactly. */
+static void put_integer(FILE *f, int64_t value)
 {
-    if (!n) { fputs("NULL", f); return; }
-    fputs("(const double[]){", f);
-    for (size_t j = 0; j < n; j++) {
-        if (j) fputs(j % 6 ? ", " : ",\n        ", f);
-        put_number(f, v[j]);
+    if (value == INT64_MIN) fputs("INT64_MIN", f);
+    else fprintf(f, "%" PRId64, value);
+}
+
+static void put_numbers(FILE *f, const double *values, size_t count, RadarNumberFormat format,
+                        int exponent)
+{
+    static const char *const tags[] = {"RADAR_I16", "RADAR_I32", "RADAR_I64", "RADAR_F64", "RADAR_IQ16"};
+    static const char *const types[] = {"int16_t", "int32_t", "int64_t", "double", "RadarComplexI16"};
+    fprintf(f, "{.format=%s, .exponent=%d, .count=%zu", tags[format], exponent, count);
+    if (count) {
+        fprintf(f, ", .data=(const %s[]){", types[format]);
+        const size_t stride = format == RADAR_IQ16 ? 2 : 1;
+        for (size_t j = 0; j < count; j += stride) {
+            if (j) fputs(j % (6 * stride) ? ", " : ",\n        ", f);
+            if (format == RADAR_IQ16) {
+                fprintf(f, "{%d, %d}", (int)radar_iq16_quantize(values[j], exponent),
+                        (int)radar_iq16_quantize(values[j + 1], exponent));
+            } else if (format == RADAR_F64) {
+                put_number(f, values[j]);
+            } else {
+                put_integer(f, (int64_t)scalbn(values[j], -exponent));
+            }
+        }
+        fputc('}', f);
     }
     fputc('}', f);
 }
@@ -128,7 +152,8 @@ static int native_value(const MValue *v, const RadarCatalogValue *original, Rada
     switch (v->type) {
     case MV_NUM:
         out->kind = RADAR_NUMBER;
-        out->numbers = v->re;
+        /* Preserve the original representation until checksumming and emission. */
+        out->numbers = (RadarNumbers){.format=RADAR_F64, .count=n, .data=v->re};
         return 0;
     case MV_STR: {
         const char *s = v->str, *root = radar_catalog_data_root();
@@ -184,10 +209,17 @@ static void put_value(FILE *f, const RadarCatalogValue *v)
     fprintf(f, "{.kind=%s, .rows=%d, .cols=%d", names[v->kind], v->rows, v->cols);
     size_t count = (size_t)v->rows * v->cols;
     switch (v->kind) {
-    case RADAR_NUMBER:
+    case RADAR_NUMBER: {
+        const double *raw = v->numbers.data;
+        RadarNumberFormat format = RADAR_F64;
+        int exponent = 0;
+        /* Real source parameters always have an exact representation, including
+         * the floating exception for nonfinite values or incompatible scales. */
+        radar_numbers_format(raw, count, 0, &format, &exponent);
         fputs(", .numbers=", f);
-        put_numbers(f, v->numbers, count);
+        put_numbers(f, raw, count, format, exponent);
         break;
+    }
     case RADAR_STRING:
     case RADAR_PATH:
         fputs(", .text=", f);
@@ -268,7 +300,7 @@ static const char *mode_name(const MValue *settings)
 int radar_write_catalog(FILE *f, const MValue *active, const ExportedMode *modes,
                         size_t count, char *err, size_t errLen)
 {
-    fputs("/* Generated native radar configuration. Arrays are column-major. */\n"
+    fputs("/* Generated native radar configuration. Arrays are column-major; fixed-point values\n * equal the stored integer times 2^exponent. W stores signed 16-bit I/Q pairs. */\n"
           "#ifndef RADAR_CONFIG_H\n#define RADAR_CONFIG_H\n\n"
           "#include <math.h>\n#include \"catalog_types.h\"\n\n"
           "static const RadarCatalog cfg = {\n    .general = ", f);
@@ -283,13 +315,21 @@ int radar_write_catalog(FILE *f, const MValue *active, const ExportedMode *modes
         put_string(f, mode_name(mode->settings));
         fputs(",\n     .settings = ", f);
         if (put_group(f, mode->settings, 1, err, errLen) != 0) return -1;
-        fprintf(f, ",\n     .recordCount = %zu, .records = (const RadarConfigRecord[]){\n", mode->recordCount);
+        fprintf(f, ",\n     .recordCount = %zu, .records = (const RadarCatalogRecord[]){\n", mode->recordCount);
         for (size_t j = 0; j < mode->recordCount; j++) {
             const RadarConfigRecord *r = &mode->records[j];
+            const int weight = !strcmp(r->name, "W");
+            const size_t components = (size_t)r->rows * r->cols * (r->isComplex ? 2u : 1u);
+            RadarNumberFormat format;
+            int exponent;
+            if ((weight && !r->isComplex) || !radar_numbers_format(r->data, components, weight, &format, &exponent)) {
+                snprintf(err, errLen, "mode %d: DBF weights must be finite complex I/Q values", mode->number);
+                return -1;
+            }
             fputs("        {", f);
             put_string(f, r->name);
             fprintf(f, ", %u, %u, %u, ", r->isComplex, r->rows, r->cols);
-            put_numbers(f, r->data, (size_t)r->rows * r->cols * (r->isComplex ? 2u : 1u));
+            put_numbers(f, r->data, components, format, exponent);
             fputs("},\n", f);
         }
         fputs("    }},\n", f);

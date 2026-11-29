@@ -437,9 +437,38 @@ static void test_capture(const char *path)
     radar_config_free(&cfg);
 }
 
+/* Malformed compiled descriptors must fail before any coefficients are read. */
+static void test_bad_catalog_record(void)
+{
+    RadarCatalog catalog = *radar_catalog();
+    RadarCatalogMode mode = catalog.modes[0];
+    RadarCatalogRecord record = mode.records[0];
+    catalog.activeMode = mode.number;
+    catalog.activeName = mode.name;
+    catalog.modes = &mode;
+    catalog.modeCount = 1;
+    mode.records = &record;
+    mode.recordCount = 1;
+
+    RadarConfig decoded;
+    char err[256] = "";
+    record.values.count = SIZE_MAX;
+    CHECK(radar_config_load_mode(&catalog, mode.number, &decoded, err, sizeof err) == -1 &&
+          strstr(err, "invalid numeric storage"), "reject a compiled payload count mismatch: %s", err);
+    record.rows = record.cols = UINT32_MAX;
+    CHECK(radar_config_load_mode(&catalog, mode.number, &decoded, err, sizeof err) == -1 &&
+          strstr(err, "invalid compiled record"), "reject unrepresentable compiled dimensions: %s", err);
+
+    const double iq[] = {0, 0};
+    record = (RadarCatalogRecord){"W", 1, 1, 1, {.format = RADAR_F64, .count = 2, .data = iq}};
+    CHECK(radar_config_load_mode(&catalog, mode.number, &decoded, err, sizeof err) == -1 &&
+          strstr(err, "invalid numeric storage"), "require complex int16 for native DBF weights: %s", err);
+}
+
 int main(int argc, char **argv)
 {
     if (argc > 1) {
+        if (!strcmp(argv[1], "--embedded")) test_bad_catalog_record();
         test_capture(argv[1]);
         test_cfar_pfa(argv[1]);
     } else {

@@ -293,8 +293,10 @@ results = run_radar_sim(cfg);
 
 The Linux C project uses a compiled [mode catalog](radar_receiver_linux/config/radar_config.h).
 It contains the shared settings, board connection, startup mode ID and name,
-and one entry for each ID in `cfg.modes.available`. The receiver, Qt panel
-and C tools use it independently of the MATLAB sources. See the
+and one entry for each ID in `cfg.modes.available`. Each entry stores its
+DBF weights as complex signed 16-bit pairs. Other numeric fields use
+scaled integers wherever they preserve the configured values exactly.
+The receiver, Qt panel and C tools use the catalog independently of the MATLAB sources. See the
 [native configuration instructions](radar_receiver_linux/README.md#configuration-without-matlab-radar_export_config).
 
 `make_input_files.m` creates the default input files in `inputs/`. The

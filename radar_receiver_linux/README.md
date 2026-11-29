@@ -96,6 +96,20 @@ selection updates `radarMode` and `radarModeName` in that receiver's live
 `RadarConfig`. Its `catalog` reference keeps the shared settings and all mode
 entries accessible. The startup choice is stored in the compiled header.
 
+Numeric settings and prepared arrays in the header use signed 16-, 32- or
+64-bit integers. Each field or array has a binary scale. Its value is the
+stored integer multiplied by `2^exponent`. Counts, IDs and ports have scale
+one. The exporter preserves a double only for special IEEE values or when
+the full range and precision of an array cannot fit one signed 64-bit scale.
+On mode selection the receiver decodes the parameters into their runtime
+types. Plot extraction and tracking continue to use floating-point arithmetic.
+
+Each configured DBF matrix `W` is stored as column-major `RadarComplexI16` pairs.
+The `re` and `im` components are both `int16_t` and share one exponent for
+the matrix. For normalized weights the exponent is −15 (Q1.15). Thus −1
+is stored as −32768, 0.5 as 16384, and +1 as 32767. A custom matrix with
+larger weights uses a coarser scale if its components need more range.
+
 To make a new default configuration from C, build the **radar_export_config**
 target. Its repeatable `--set` option changes settings in memory.
 `--out` selects the output file and defaults to `config/radar_config.h`.

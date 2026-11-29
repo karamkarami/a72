@@ -29,6 +29,7 @@
 
 #include "mat_file.h"
 #include "mfile.h"
+#include "../config/catalog_numeric.h"
 #include "../src/config_records.h"
 #ifdef RADAR_EXPORT_LIBRARY
 #include "../src/radar_rx.h"
@@ -2615,8 +2616,9 @@ static RadarConfigRecord *pack_records(char *err, size_t errLen)
             strcpy(r->name, s->name);
             r->rows = (uint32_t)s->rows;
             r->cols = (uint32_t)s->cols;
-            r->isComplex = (uint32_t)s->cplx;
-            if (!s->cplx) {
+            const int weight = !strcmp(s->name, "W");
+            r->isComplex = (uint32_t)(s->cplx || weight);
+            if (!r->isComplex) {
                 r->data = s->re;
                 s->re = NULL;
             } else {
@@ -2625,8 +2627,24 @@ static RadarConfigRecord *pack_records(char *err, size_t errLen)
                 if (!iq) break;
                 for (size_t j = 0; j < n; j++) {
                     iq[2*j] = s->re[j];
-                    iq[2*j+1] = s->im[j];
+                    iq[2*j+1] = s->cplx ? s->im[j] : 0.0;
                 }
+#ifdef RADAR_EXPORT_LIBRARY
+                /* Runtime re-derivation must match a profile loaded from the
+                 * header. The separate .bin writer keeps its original precision. */
+                if (weight) {
+                    RadarNumberFormat format;
+                    int exponent;
+                    if (!radar_numbers_format(iq, 2 * n, 1, &format, &exponent)) {
+                        snprintf(err, errLen, "DBF weights must be finite for complex int16 storage");
+                        free(iq);
+                        free_packed(records, (size_t)i);
+                        return NULL;
+                    }
+                    for (size_t j = 0; j < 2 * n; j++)
+                        iq[j] = scalbn((double)radar_iq16_quantize(iq[j], exponent), exponent);
+                }
+#endif
                 r->data = iq;
             }
         }

@@ -31,37 +31,54 @@ settings = apply_radar_mode(settings);
 assert(settings.custom.onlySeven == 30149);   % still in MATLAB; belongs only to mode 7
 settings.ant.rpm = 12;              % an edit to the active mode survives export
 settings.headerProbe.limits = [-0.0, Inf, -Inf, NaN, realmax, realmin];
-export_receiver_config(settings, header);
-assert(exist(header, 'file') == 2);
-if isunix && system('command -v cc >/dev/null 2>&1') == 0
-    source = fullfile(tests, 'receiver_header_probe.c');
-    includes = fullfile(root, 'radar_receiver_linux', 'config');
-    command = ['cd ' shell_quote(folder) ' && cc -I. -I' shell_quote(includes) ...
-               ' -std=c11 -pedantic-errors -Wall -Wextra -Werror ' shell_quote(source) ' -o probe'];
-    [status, output] = system(command);
-    assert(status == 0, ['C11 catalog compilation failed: ' output]);
-    for i = 1:numel(settings.modes.available)
-        c = settings;
-        id = settings.modes.available(i);
-        if id ~= settings.modes.active
-            c.modes.active = id;
-            c = apply_radar_mode(c);
-        end
-        binary = fullfile(folder, 'expected.bin');
-        compiled = fullfile(folder, 'compiled.bin');
-        export_receiver_config(c, binary);
-        command = sprintf('cd %s && ./probe %d %d %s %s %s', shell_quote(folder), ...
-                          id, i - 1, shell_quote(c.modes.name), shell_quote(settings.modes.name), ...
-                          shell_quote(compiled));
-        [status, output] = system(command);
-        assert(status == 0, sprintf('Compiled catalog lookup failed for mode %d: %s', id, output));
-        assert(isequal(read_bytes(compiled), read_bytes(binary)), ...
-               sprintf('Receiver records differ for mode %d', id));
+settings.headerProbe.range = [realmax, realmin]; % neither a shared 64-bit scale nor float32 covers both
+settings.headerProbe.fraction = [-0.25, 0.75];
+original = load(settings.files.dbf, 'W', 'beamEl_deg');
+settings.files.dbf = fullfile(folder, 'weights.mat');
+canCompile = isunix && system('command -v cc >/dev/null 2>&1') == 0;
+for exponent = [-15, -13]
+    matrix = original;
+    if exponent == -15
+        matrix.W(1, 1) = complex(1, -1);         % positive saturation and exact negative endpoint
+        matrix.W(2, 1) = complex(2^-16, -2^-16); % ties round away from zero on both components
+    else
+        matrix.W = real(matrix.W);               % the custom binary record is real-only
+        matrix.W(1, 1) = 3;                      % still requires scaled int16 (real, zero imaginary)
+        matrix.W(2, 1) = -2.5;
     end
-else
-    fprintf('  Compiler round-trip skipped (requires a Unix C11 compiler).\n');
+    save(settings.files.dbf, '-struct', 'matrix', '-v7');
+    export_receiver_config(settings, header);
+    assert(exist(header, 'file') == 2);
+    if canCompile
+        compare_compiled_modes(tests, root, folder, settings, exponent);
+    end
 end
+if ~canCompile, fprintf('  Compiler round-trip skipped (requires a Unix C11 compiler).\n'); end
 ok = true;
+end
+
+function compare_compiled_modes(tests, root, folder, settings, exponent)
+source = fullfile(tests, 'receiver_header_probe.c');
+includes = fullfile(root, 'radar_receiver_linux', 'config');
+command = ['cd ' shell_quote(folder) ' && cc -I. -I' shell_quote(includes) ...
+           ' -std=c11 -pedantic-errors -Wall -Wextra -Werror ' shell_quote(source) ' -lm -o probe'];
+[status, output] = system(command);
+assert(status == 0, ['C11 catalog compilation failed: ' output]);
+for i = 1:numel(settings.modes.available)
+    c = settings;
+    id = settings.modes.available(i);
+    if id ~= settings.modes.active
+        c.modes.active = id;
+        c = apply_radar_mode(c);
+    end
+    binary = fullfile(folder, 'expected.bin');
+    export_receiver_config(c, binary);
+    command = sprintf('cd %s && ./probe %d %d %s %s %s %d', shell_quote(folder), ...
+                      id, i - 1, shell_quote(c.modes.name), shell_quote(settings.modes.name), ...
+                      shell_quote(binary), exponent);
+    [status, output] = system(command);
+    assert(status == 0, sprintf('Compiled catalog mismatch for mode %d, scale 2^%d: %s', id, exponent, output));
+end
 end
 
 function restore_test_environment(folder, priorPath)
@@ -74,11 +91,4 @@ function arg = shell_quote(path)
 % A single quote inside a POSIX shell argument must be quoted outside the surrounding quotes.
 quote = char(39);
 arg = [quote strrep(path, quote, [quote '"' quote '"' quote]) quote];
-end
-
-function bytes = read_bytes(path)
-fid = fopen(path, 'rb');
-assert(fid >= 0);
-cleanup = onCleanup(@() fclose(fid));
-bytes = fread(fid, Inf, '*uint8');
 end

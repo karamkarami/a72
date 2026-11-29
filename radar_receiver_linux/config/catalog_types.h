@@ -9,6 +9,19 @@ typedef enum {
     RADAR_NUMBER, RADAR_STRING, RADAR_PATH, RADAR_CELL, RADAR_STRUCT
 } RadarCatalogKind;
 
+/* A fixed-point component decodes to its signed integer code times 2^exponent.
+ * IQ16 stores adjacent signed components of a complex coefficient. */
+typedef enum { RADAR_I16, RADAR_I32, RADAR_I64, RADAR_F64, RADAR_IQ16 } RadarNumberFormat;
+
+typedef struct { int16_t re, im; } RadarComplexI16;
+
+typedef struct {
+    RadarNumberFormat format;
+    int exponent;
+    size_t count;                /* Real components, including both components of IQ16 pairs. */
+    const void *data;
+} RadarNumbers;
+
 typedef struct RadarCatalogField RadarCatalogField;
 
 typedef struct {
@@ -20,7 +33,7 @@ typedef struct {
 typedef struct RadarCatalogValue {
     RadarCatalogKind kind;
     int rows, cols;
-    const double *numbers;
+    RadarNumbers numbers;
     const char *text;
     const struct RadarCatalogValue *items;
     RadarCatalogGroup members;
@@ -31,18 +44,18 @@ struct RadarCatalogField {
     RadarCatalogValue value;
 };
 
-/* Receiver records use column-major doubles. Complex payloads interleave real and imaginary values. */
+/* Prepared header records use typed storage, in column-major component order. */
 typedef struct {
     char name[33];
     uint32_t isComplex, rows, cols;
-    const double *data;
-} RadarConfigRecord;
+    RadarNumbers values;
+} RadarCatalogRecord;
 
 typedef struct {
     int number;
     const char *name;
     RadarCatalogGroup settings;
-    const RadarConfigRecord *records;
+    const RadarCatalogRecord *records;
     size_t recordCount;
 } RadarCatalogMode;
 

@@ -17,6 +17,7 @@
 #endif
 
 #include "mfile.h"
+#include "../config/catalog_numeric.h"
 
 #include <ctype.h>
 #include <limits.h>
@@ -839,9 +840,9 @@ static MValue *native_value(const RadarCatalogValue *field)
     const int count = field->rows * field->cols;
     switch (field->kind) {
     case RADAR_NUMBER: {
-        if (count && !field->numbers) return NULL;
+        if (!radar_numbers_valid(&field->numbers, (size_t)count)) return NULL;
         MValue *v = mv_num(field->rows, field->cols);
-        if (count) memcpy(v->re, field->numbers, (size_t)count * sizeof(double));
+        for (int i = 0; i < count; i++) v->re[i] = radar_number_at(&field->numbers, (size_t)i);
         return v;
     }
     case RADAR_STRING:

@@ -41,8 +41,8 @@ general = allFields(common, :);
 base = collect_fields(general);
 base.modes.available = cfg.modes.available;
 
-fprintf(fid, ['/* Receiver configuration. General and per-mode settings are column-major.\n' ...
-              ' * Prepared receiver records contain interleaved real/imaginary pairs. */\n' ...
+fprintf(fid, ['/* Receiver configuration. Arrays are column-major. Fixed codes represent code * 2^exponent.\n' ...
+              ' * DBF weights are signed IQ16 pairs. Other fields use lossless integer codes when possible. */\n' ...
               '#ifndef RADAR_CONFIG_H\n#define RADAR_CONFIG_H\n\n#include <math.h>\n' ...
               '#include "catalog_types.h"\n\n']);
 generalChecksum = write_fields(fid, 'radar_general', general, root);
@@ -142,10 +142,8 @@ elseif isnumeric(v) || islogical(v)
         numbers = octets(:).';
     end
     bytes = [uint8(0), le_bytes(uint32(size(v))), numbers];
-    fprintf(fid, '{.kind = RADAR_NUMBER, .rows = %d, .cols = %d', size(v, 1), size(v, 2));
-    if ~isempty(v)
-        fprintf(fid, ', .numbers = (const double[]){%s}', c_numbers(double(v(:))));
-    end
+    fprintf(fid, '{.kind = RADAR_NUMBER, .rows = %d, .cols = %d, .numbers = ', size(v, 1), size(v, 2));
+    write_numbers(fid, double(v(:)), false);
     fprintf(fid, '}');
 elseif iscell(v) || (isstruct(v) && ~isscalar(v))
     items = cell(1, numel(v));
@@ -184,25 +182,98 @@ end
 end
 
 function write_records(fid, id, records)
-fprintf(fid, 'static const RadarConfigRecord radar_mode_%d_records[] = {\n', id);
+fprintf(fid, 'static const RadarCatalogRecord radar_mode_%d_records[] = {\n', id);
 for k = 1:numel(records)
     name = records{k}{1};
     value = records{k}{2};
-    isComplex = ~isreal(value);
+    iq16 = strcmp(name, 'W');
+    isComplex = iq16 || ~isreal(value);
     data = double(value(:));
     if isComplex, data = [real(data).'; imag(data).']; end
-    fprintf(fid, '    {%s, %d, %d, %d, (const double[]){', c_string(name), isComplex, size(value, 1), size(value, 2));
-    if isempty(data)
-        fprintf(fid, '0.0');
-    else
-        for first = 1:8:numel(data)
-            if first > 1, fprintf(fid, ',\n        '); end
-            fprintf(fid, '%s', c_numbers(data(first:min(first + 7, end))));
-        end
-    end
-    fprintf(fid, '}},\n');
+    fprintf(fid, '    {%s, %d, %d, %d, ', c_string(name), isComplex, size(value, 1), size(value, 2));
+    write_numbers(fid, data(:), iq16);
+    fprintf(fid, '},\n');
 end
 fprintf(fid, '};\n\n');
+end
+
+function write_numbers(fid, data, iq16)
+if iq16
+    if any(~isfinite(data)), error('DBF weights must be finite for IQ16 storage.'); end
+    exponent = -15;
+    peak = max([0; abs(data)]);
+    if peak > 1
+        [~, power] = log2(peak);
+        exponent = max(exponent, power-16);
+        while round(pow2(min(data), -exponent)) < -32768 || round(pow2(max(data), -exponent)) > 32767
+            exponent = exponent + 1;
+        end
+    end
+    codes = min(32767, round(pow2(data, -exponent)));
+    if any(~isfinite(pow2(codes, exponent))), error('DBF weights exceed the IQ16 storage range.'); end
+    format = 'RADAR_IQ16';
+    type = 'RadarComplexI16';
+else
+    [format, type, codes, exponent] = lossless_codes(data);
+end
+fprintf(fid, '{%s, %d, %d, ', format, exponent, numel(data));
+if isempty(data), fprintf(fid, 'NULL}'); return; end
+fprintf(fid, '(const %s[]){', type);
+for first = 1:8:numel(codes)
+    if first > 1, fprintf(fid, ',\n        '); end
+    block = codes(first:min(first + 7, end));
+    if iq16
+        text = sprintf('{%.0f, %.0f}, ', block);
+        text = text(1:end-2);
+    elseif strcmp(format, 'RADAR_F64')
+        text = c_numbers(block);
+    else
+        block(block == 0) = 0;          % An integer literal never needs a signed zero
+        text = sprintf('%.0f, ', block);
+        text = strrep(text(1:end-2), '-9223372036854775808', 'INT64_MIN');
+    end
+    fprintf(fid, '%s', text);
+end
+fprintf(fid, '}}');
+end
+
+function [format, type, codes, exponent] = lossless_codes(values)
+% The least significant set bit of each binary64 mantissa determines the
+% finest shared binary scale required for an exact integer representation.
+format = 'RADAR_F64'; type = 'double'; codes = values; exponent = 0;
+if any(~isfinite(values)) || any(1 ./ values(values == 0) == -Inf), return; end
+nz = values ~= 0;
+if any(nz)
+    [fraction, powers] = log2(abs(values(nz)));
+    mantissas = uint64(pow2(fraction, 53));
+    bits = powers - 53;
+    even = bitand(mantissas, uint64(1)) == 0;
+    while any(even)
+        mantissas(even) = bitshift(mantissas(even), -1);
+        bits(even) = bits(even) + 1;
+        even = bitand(mantissas, uint64(1)) == 0;
+    end
+    leastBit = min(bits);
+    exponent = min(0, leastBit);
+    % Scaling each mantissa separately also handles subnormal numbers.
+    codes(nz) = sign(values(nz)) .* pow2(fraction, powers-exponent);
+    if leastBit > 0 && any(codes < -2^63 | codes >= 2^63)
+        exponent = leastBit;
+        codes(nz) = sign(values(nz)) .* pow2(fraction, powers-exponent);
+    end
+    if any(codes < -2^63 | codes >= 2^63)
+        codes = values;
+        exponent = 0;
+        return;
+    end
+end
+if any(codes < -2^31 | codes >= 2^31)
+    format = 'RADAR_I64'; type = 'int64_t';
+elseif any(codes < -2^15 | codes >= 2^15)
+    format = 'RADAR_I32'; type = 'int32_t';
+else
+    format = 'RADAR_I16'; type = 'int16_t';
+end
 end
 
 function bytes = string_bytes(v)
