@@ -55,7 +55,6 @@ struct BoardControl {
     ModeSettings mem[8];
     int          haveCfg;       /* a configuration for the worker (mu)         */
     RadarConfig  cfg;
-    int          cfgMode;
     ModeSettings cfgS;
     char         notes[NOTES][256];
     int          nHead, nCount;
@@ -226,7 +225,6 @@ static int post_config(BoardControl *bc, int mode, const ModeSettings *s)
     mutex_lock(&bc->mu);
     if (bc->haveCfg) radar_config_free(&bc->cfg);
     bc->cfg = cfg;
-    bc->cfgMode = mode;
     bc->cfgS = *s;
     bc->haveCfg = 1;
     mutex_unlock(&bc->mu);
@@ -638,7 +636,7 @@ int board_control_take_config(BoardControl *bc, RadarConfig *cfg, int *mode, Mod
     const int have = bc->haveCfg;
     if (have) {
         *cfg = bc->cfg;
-        if (mode) *mode = bc->cfgMode;
+        if (mode) *mode = cfg->radarMode;
         if (s) *s = bc->cfgS;
         bc->haveCfg = 0;
         memset(&bc->cfg, 0, sizeof bc->cfg);

@@ -517,10 +517,9 @@ int main(int argc, char **argv)
     }
     if (!format) {
         char configError[512];
-        MValue *cfg = mfile_eval(RADAR_SOURCE_DIR "/../radar_config.m", NULL, 0,
-                                 configError, sizeof configError);
+        MValue *cfg = radar_catalog_eval(NULL, 0, configError, sizeof configError);
         if (!cfg) {
-            fprintf(stderr, "radar_config.m: %s\n", configError);
+            fprintf(stderr, "compiled config/radar_config.h: %s\n", configError);
             return 2;
         }
         const MValue *setting = mvalue_get(cfg, "udp.format");

@@ -229,7 +229,7 @@ active one among them); the run summary prints the mode, its name and the
 waveforms. For the C receiver
 the mode is exported like any other setting (`export_receiver_config(cfg)`,
 or without MATLAB `radar_export_config --set "cfg.modes.active = 1; cfg =
-apply_radar_mode(cfg);"`; `radar_export_config` runs the mode files itself);
+apply_radar_mode(cfg);"`; the C exporter selects the entry from its compiled mode catalog);
 the configuration file holds the mode number (record `radarMode`, printed by the receiver). The receiver processes the mode it was
 configured for; to change the mode, export the configuration again and
 restart it.
@@ -291,11 +291,11 @@ export_receiver_config(cfg);        % write config/radar_config.h in the Linux p
 results = run_radar_sim(cfg);
 ```
 
-The configuration file of the C receiver can also be written without
-MATLAB: the program `radar_export_config` of the receiver project (a run
-configuration of the same name in CLion) reads `radar_config.m` itself and
-writes `config/radar_config.h` (see `radar_receiver_linux/README.md`,
-"Configuration without MATLAB").
+The Linux C project uses a compiled [mode catalog](radar_receiver_linux/config/radar_config.h).
+It contains the shared settings, board connection, startup mode ID and name,
+and one entry for each ID in `cfg.modes.available`. The receiver, Qt panel
+and C tools use it independently of the MATLAB sources. See the
+[native configuration instructions](radar_receiver_linux/README.md#configuration-without-matlab-radar_export_config).
 
 `make_input_files.m` creates the default input files in `inputs/`. The
 simulator calls it automatically when a file is missing, or when a default
@@ -365,7 +365,7 @@ file was built for other values (for example after you change
 | `src/track_tomht.m` | TOMHT tracker: track-oriented MHT, k-best global hypotheses (Murty), N-scan pruning, IMM-UKF filter (`cfg.track.method = 'tomht'`) |
 | `src/plot_vr_span.m`, `plot_params.m` | the span of the Doppler axis of a plot on the carrier of its sub-pulse (trackers) |
 | `src/save_block_file.m` | matched filter / Doppler output of a PRI to a .mat file (`cfg.io.saveMf`, `cfg.io.saveDoppler`) |
-| `src/write_config_m.m`, `export_targets_csv.m` | a cfg changed in MATLAB as a file of assignments, the targets as CSV: for the C programs (`radar_generate_ddc --config-m FILE --targets FILE`, `radar_export_config --config-m FILE`) |
+| `src/write_config_m.m`, `export_targets_csv.m` | save MATLAB settings as assignments, or export targets as CSV for `radar_generate_ddc --targets FILE` |
 
 ## Input files (`inputs/`)
 
@@ -1349,9 +1349,8 @@ radar_receiver_linux/build/radar_stream_send output/ddc_pulses --port 50000   % 
 
 The receiver project has a program (a CLion run configuration) that does
 what `generate_ddc_files.m` does: `radar_generate_ddc` reads
-`radar_config.m` itself (the interpreter of `radar_export_config`; `--set
-"cfg.x = ...;"` changes it, `--config-m FILE` reads another file, e.g. one
-written by `write_config_m(cfg, file)`), simulates every active PRI up to the
+the compiled mode catalog (`--set "cfg.x = ...;"` overrides a setting),
+simulates every active PRI up to the
 DDC output in parallel (OpenMP) and writes the same `ddc_<n>.mat` files (and,
 with `cfg.io.saveRaw` or `--raw`, `pulse_<n>.mat`), header included: targets
 of `cfg.scenario.type` (`'six'`, `'challenge'`, `'random'`) or from a CSV file
@@ -1603,15 +1602,14 @@ settings ...* and the status.
   that it is set, that it is not set (the board reads back another value),
   or that the board did not respond (timeout 0.5 s, one retry).
 * The receiver uses a new **radar mode, phase code, stagger pattern, RPM,
-  F1 or F2** when the board confirms it: it evaluates `radar_config.m` with
-  the new settings (`cfg.modes.active` and the settings, as
-  `radar_export_config --set`), closes the open plots and goes on with the
-  new configuration (the PPI takes the new instrumented range). The RPM goes
+  F1 or F2** when the board confirms it. It loads the selected mode from the
+  compiled catalog, applies the confirmed settings, closes the open plots
+  and continues with the new configuration (the PPI takes the new instrumented range). The RPM goes
   to the board only with `cfg.board.sendRpm = true` (address 0x32, for the
   simulator); else only the receiver uses it. STC, gain and the operation
   mode are only sent.
 * A new radar mode gets its settings sent in turn: the ones kept for it, or
-  the defaults of its mode file. The confirmed settings of every mode are
+  its defaults in the compiled catalog. The confirmed settings of every mode are
   kept until the program ends; *Reset defaults for this mode* sends the
   defaults of the current mode at once, *Reset defaults for all modes*
   forgets every mode (the current one is sent at once, the others when they
@@ -1629,10 +1627,9 @@ settings ...* and the status.
 * Every change goes to the console and, while a log runs, to its
   `log_info.txt`.
 
-The receiver reads the settings of the modes from `radar_config.m` (option
-`--config-m`, default `../radar_config.m`; give the `--set` statements of
-the export again with `--config-set`). `--no-board` switches the section
-off.
+The receiver reads its mode list, control options and board connection from
+`radar_config.h`. Use `--config-set` for a runtime override and `--no-board`
+to disable the board controls.
 
 ### radar_live_sim
 

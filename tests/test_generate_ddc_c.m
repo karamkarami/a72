@@ -1,7 +1,7 @@
 function ok = test_generate_ddc_c()
 %TEST_GENERATE_DDC_C  The C program radar_generate_ddc against generate_ddc_files.m.
-%   The configuration of every case goes to the C program as a file
-%   (write_config_m.m) with the targets (export_targets_csv.m).
+%   Each case passes its changes to the compiled C configuration with --set,
+%   and its targets as a CSV file (export_targets_csv.m).
 %   1. Without noise, clutter and Swerling fluctuation a PRI is deterministic:
 %      the C files must hold the same PRIs as MATLAB's, the same header, and
 %      the same I, Q up to the rounding of a few ADC samples (MATLAB sums the
@@ -63,7 +63,8 @@ for k = 1:size(cases, 1)
     c.sim.sectors_deg = [10 10.25];
     c.targets = [make_target('A', 10, 20e3, 10.1, 1000, 150, 0), make_target('B', 5, 50e3, 10.2, 5000, -200, 30)];
     c.clutter.enable = false;  c.rx.addThermalNoise = false;  c.adc.addAdcNoise = false;  c.sim.swerling = 0;
-    [okRun, fm, fc] = run_both(c, out, gen, sprintf('det%d', k), '');
+    settings = generator_settings(c, cases{k, 2});
+    [okRun, fm, fc] = run_both(c, out, gen, sprintf('det%d', k), settings, '');
     good = okRun;
     nSame = 0;  nAll = 0;  dMax = 0;  hdrOk = true;
     fmList = dir(fullfile(fm, 'ddc_*.mat'));  fcList = dir(fullfile(fc, 'ddc_*.mat'));
@@ -100,11 +101,11 @@ for az = [40 125]                                      % mountains, hills
     clut.rho = amp(sub2ind(size(amp), double(clut.cellRow), clut.cellRange));
     clut.fd_Hz(:) = 0;  clut.dc = [];
     fc = fullfile(out, sprintf('fixed%d_c', az));
-    write_config_m(c, fullfile(out, 'fixed_cfg.m'));
+    settings = generator_settings(c, {});
     export_targets_csv(c.targets, fullfile(out, 'fixed_targets.csv'));
     setenv('RADAR_GEN_FIXED_CLUTTER', '1');
-    [st, txt] = system(sprintf('"%s" --config-m "%s" --targets "%s" --out "%s" --no-raw --quiet', gen, ...
-                               fullfile(out, 'fixed_cfg.m'), fullfile(out, 'fixed_targets.csv'), fc));
+    [st, txt] = system(sprintf('"%s" --set "%s" --targets "%s" --out "%s" --no-raw --quiet', gen, ...
+                               settings, fullfile(out, 'fixed_targets.csv'), fc));
     setenv('RADAR_GEN_FIXED_CLUTTER', '');
     if st ~= 0, fprintf('%s', txt); end
     fl = dir(fullfile(fc, 'ddc_*.mat'));
@@ -129,7 +130,8 @@ end
 c = base;
 c.sim.sectors_deg = [(95:5:165).', (95:5:165).' + 0.04];
 c.targets = make_target('Z', 1e-30, 79e3, 0, 0, 0, 0);
-[okRun, fm, fc] = run_both(c, out, gen, 'clut', '--threads 3');
+settings = generator_settings(c, {});
+[okRun, fm, fc] = run_both(c, out, gen, 'clut', settings, '--threads 3');
 sys = setup_radar(c);
 [sm, lm, nm] = window_power(fm, sys);  [sc, lc, nc] = window_power(fc, sys);
 % (one random clutter map each: the power of a few PRIs scatters by about +-1.5 dB; the
@@ -140,8 +142,8 @@ ok = report(sprintf(['noise and clutter over the hills (%d PRIs): short window %
                     10*log10(sm), 10*log10(sc), 10*log10(lm), 10*log10(lc), 10*log10(nm), 10*log10(nc)), good) && ok;
 % the random reflectivities of all clutter cells: their total power equals the expected one
 setenv('RADAR_GEN_DEBUG', '1');
-[st, txt] = system(sprintf('"%s" --config-m "%s" --targets "%s" --out "%s" --no-raw --max-pulses 1', gen, ...
-                           fullfile(out, 'clut_cfg.m'), fullfile(out, 'clut_targets.csv'), fullfile(out, 'clut_dbg')));
+[st, txt] = system(sprintf('"%s" --set "%s" --targets "%s" --out "%s" --no-raw --max-pulses 1', gen, ...
+                           settings, fullfile(out, 'clut_targets.csv'), fullfile(out, 'clut_dbg')));
 setenv('RADAR_GEN_DEBUG', '');
 tok = regexp(txt, 'expected cell powers ([\d.e+-]+), drawn ([\d.e+-]+)', 'tokens', 'once');
 ratio = NaN;
@@ -150,8 +152,8 @@ ok = report(sprintf('random clutter reflectivities: drawn / expected power of al
             abs(ratio - 1) < 0.01) && ok;
 % reproducible: the same files with one thread
 fcAgain = fullfile(out, 'clut_c1');
-[st, txt] = system(sprintf('"%s" --config-m "%s" --targets "%s" --out "%s" --no-raw --threads 1 --quiet', gen, ...
-                           fullfile(out, 'clut_cfg.m'), fullfile(out, 'clut_targets.csv'), fcAgain));
+[st, txt] = system(sprintf('"%s" --set "%s" --targets "%s" --out "%s" --no-raw --threads 1 --quiet', gen, ...
+                           settings, fullfile(out, 'clut_targets.csv'), fcAgain));
 fl = dir(fullfile(fcAgain, 'ddc_*.mat'));
 same = st == 0 && ~isempty(fl);
 for i = 1:numel(fl) * same
@@ -194,17 +196,33 @@ rmdir(out, 's');
 fprintf('C DDC file generator (radar_generate_ddc): %s\n', ternary(ok, 'PASS', 'FAIL'));
 end
 
-function [ok, fm, fc] = run_both(c, out, gen, name, extra)
+function [ok, fm, fc] = run_both(c, out, gen, name, settings, extra)
 % The same configuration through generate_ddc_files.m and radar_generate_ddc.
 fm = fullfile(out, [name '_m']);  fc = fullfile(out, [name '_c']);
 c.io.ddcFolder = fm;
 generate_ddc_files(c, 0);
-cfgM = fullfile(out, [name '_cfg.m']);  tg = fullfile(out, [name '_targets.csv']);
-write_config_m(c, cfgM);
+tg = fullfile(out, [name '_targets.csv']);
 export_targets_csv(c.targets, tg);
-[st, txt] = system(sprintf('"%s" --config-m "%s" --targets "%s" --out "%s" --no-raw --quiet %s', gen, cfgM, tg, fc, extra));
+[st, txt] = system(sprintf('"%s" --set "%s" --targets "%s" --out "%s" --no-raw --quiet %s', gen, settings, tg, fc, extra));
 ok = st == 0;
 if ~ok, fprintf('%s', txt); end
+end
+
+function settings = generator_settings(c, overrides)
+% Apply just this case's changes to the compiled configuration.
+settings = '';
+for k = 1:size(overrides, 1)
+    key = overrides{k, 1};
+    val = overrides{k, 2};
+    if ischar(val), literal = ['''' val '''']; else, literal = mat2str(val, 17); end
+    settings = [settings sprintf('cfg.%s = %s; ', key, literal)]; %#ok<AGROW>
+    if strcmp(key, 'modes.active')
+        settings = [settings 'cfg = apply_radar_mode(cfg); ']; %#ok<AGROW>
+    end
+end
+settings = [settings sprintf(['cfg.sim.sectors_deg = %s; cfg.clutter.enable = %d; ' ...
+    'cfg.rx.addThermalNoise = %d; cfg.adc.addAdcNoise = %d; cfg.sim.swerling = %d;'], ...
+    mat2str(c.sim.sectors_deg, 17), c.clutter.enable, c.rx.addThermalNoise, c.adc.addAdcNoise, c.sim.swerling)];
 end
 
 function same = same_header(a, b)

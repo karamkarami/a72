@@ -857,8 +857,8 @@ int main(int argc, char **argv)
         BoardSim *sim = board_sim_open(50231, "127.0.0.1", 50232, regs, 0, err, sizeof err);
         BoardInfo bi;
         const char *sets[3] = { "cfg.board.host = '127.0.0.1';", "cfg.board.port = 50231;", "cfg.board.replyPort = 50232;" };
-        const int okInfo = board_info_load(RADAR_SOURCE_DIR "/../radar_config.m", sets, 3, &bi, err, sizeof err) == 0;
-        check(sim && okInfo, "Radar Settings: the simulated board and the modes of radar_config.m");
+        const int okInfo = board_info_load(radar_catalog(), sets, 3, &bi, err, sizeof err) == 0;
+        check(sim && okInfo, "Radar Settings: the simulated board and the modes of the compiled catalog");
         if (sim && okInfo) {
             for (int i = 0; i < bi.nModes; i++) if (bi.modes[i].mode == 0) {
                 bi.modes[i].stcOptions[2] = 2;          /* the shared choice must fit J2 for STC, J1 for gain */
@@ -965,11 +965,12 @@ int main(int argc, char **argv)
                   "Radar Settings: the receiver configuration of the new phase code");
             radar_config_free(&next);
             QComboBox *modeBox = bw.boardCombo(BOARD_MODE);
-            modeBox->setCurrentIndex(1);
-            emit modeBox->activated(1);                   /* mode 1 (LFM: no phase code) */
+            const int modeIndex = modeBox->findData(1.0);
+            modeBox->setCurrentIndex(modeIndex);
+            emit modeBox->activated(modeIndex);                   /* mode 1 (LFM: no phase code) */
             settle();
-            check(board_sim_register(sim, 0x00) == 1 && !bw.boardCombo(BOARD_CODE)->isEnabled(),
-                  "Radar Settings: mode 1, its phase code dropdown is off");
+            check(board_sim_register(sim, 0x00) == 1 && modeBox->currentText().contains("lfm_mode") &&
+                  !bw.boardCombo(BOARD_CODE)->isEnabled(), "Radar Settings: mode 1 name and options");
             check(choices(auxStc) == four && choices(auxGain) == four &&
                   auxStc->currentText() == "1" && auxGain->currentText() == "1",
                   "changing mode shows the new common options and confirmed auxiliary values");

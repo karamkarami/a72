@@ -1,30 +1,43 @@
+#include "catalog_checksum.h"
 #include "config_records.h"
 #include "radar_rx.h"
 
-#ifndef RADAR_CONFIG_HEADER
-#define RADAR_CONFIG_HEADER "../config/radar_config.h"
-#endif
-#include RADAR_CONFIG_HEADER
+#include <limits.h>
+#include <stdio.h>
+#include <string.h>
 
-/* Reject dimensions that would read past an edited header's array. Empty
- * MATLAB matrices occupy a one-element placeholder in standard C. */
-#define CHECK_SCALAR(field)
-#define CHECK_ARRAY(field, complexFlag, nr, nc) \
-    _Static_assert((size_t)(nr) * (nc) * (1u + (complexFlag)) <= sizeof(cfg.field) / sizeof(double), \
-                   "radar configuration array too short: " #field);
-RADAR_CONFIG_RECORDS(CHECK_SCALAR, CHECK_ARRAY)
-#undef CHECK_SCALAR
-#undef CHECK_ARRAY
-
-#define SCALAR_RECORD(field) { #field, 0, 1, 1, &cfg.field },
-#define ARRAY_RECORD(field, complexFlag, nr, nc) { #field, complexFlag, nr, nc, cfg.field },
-static const RadarConfigRecord records[] = {
-    RADAR_CONFIG_RECORDS(SCALAR_RECORD, ARRAY_RECORD)
-};
-#undef SCALAR_RECORD
-#undef ARRAY_RECORD
+int radar_config_load_mode(const RadarCatalog *catalog, int number, RadarConfig *out, char *err, size_t errLen)
+{
+    memset(out, 0, sizeof *out);
+    const char *invalid = radar_catalog_metadata_error(catalog);
+    if (invalid) {
+        if (err && errLen) snprintf(err, errLen, "%s", invalid);
+        return -1;
+    }
+    for (size_t i = 0; i < catalog->modeCount; i++) {
+        const RadarCatalogMode *mode = &catalog->modes[i];
+        if (mode->number != number) continue;
+        if (mode->recordCount > INT_MAX || !mode->records || !mode->name) break;
+        if (!radar_catalog_group_current(&catalog->general) || !radar_catalog_group_current(&mode->settings)) {
+            if (err && errLen) snprintf(err, errLen, "the source settings for mode %d differ from its prepared records", number);
+            return RADAR_CONFIG_REBUILD;
+        }
+        if (radar_config_from_records(catalog, mode->records, (int)mode->recordCount, out, err, errLen) != 0)
+            return -1;
+        if (out->radarMode != number) {
+            radar_config_free(out);
+            if (err && errLen) snprintf(err, errLen, "prepared receiver records do not belong to mode %d", number);
+            return -1;
+        }
+        snprintf(out->radarModeName, sizeof out->radarModeName, "%s", mode->name);
+        return 0;
+    }
+    if (err && errLen) snprintf(err, errLen, "no compiled receiver configuration for mode %d", number);
+    return -1;
+}
 
 int radar_config_load_default(RadarConfig *out, char *err, size_t errLen)
 {
-    return radar_config_from_records(records, sizeof records / sizeof records[0], out, err, errLen);
+    const RadarCatalog *catalog = radar_catalog();
+    return radar_config_load_mode(catalog, catalog->activeMode, out, err, errLen);
 }

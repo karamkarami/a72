@@ -5,44 +5,69 @@ root = fileparts(tests);
 addpath(root, fullfile(root, 'src'));
 folder = [tempname() ' receiver''s $config'];   % exercise literal paths through both export and compilation
 mkdir(folder);
-cleanup = onCleanup(@() rmdir(folder, 's'));
+priorPath = path;
+cleanup = onCleanup(@() restore_test_environment(folder, priorPath));
 header = fullfile(folder, 'radar_config.h');
-binary = fullfile(folder, 'original.bin');
 settings = radar_config();
+% A custom mode derives a value from a common field and defines an option
+% that must not leak into other modes, even after MATLAB has run this mode.
+modeFolder = fullfile(folder, 'modes');
+mkdir(modeFolder);
+fid = fopen(fullfile(modeFolder, 'radar_config_mode_7.m'), 'w');
+assert(fid >= 0);
+fprintf(fid, ['function cfg = radar_config_mode_7(cfg)\n' ...
+    'cfg = radar_config_mode_1(cfg);\n' ...
+    'cfg.modes.name = ''test_seven'';\n' ...
+    'cfg.custom.onlySeven = cfg.board.port + 7;\nend\n']);
+assert(fclose(fid) == 0);
+addpath(modeFolder, '-begin');
+clear radar_config_mode_7;
+settings.board.port = 30142;
+settings.modes.available = [7 0 2];  % sparse IDs; delegated mode 1 is not itself available
+settings.modes.active = 7;
+settings = apply_radar_mode(settings);
+settings.modes.active = 2;
+settings = apply_radar_mode(settings);
+assert(settings.custom.onlySeven == 30149);   % still in MATLAB; belongs only to mode 7
+settings.ant.rpm = 12;              % an edit to the active mode survives export
+settings.headerProbe.limits = [-0.0, Inf, -Inf, NaN, realmax, realmin];
 export_receiver_config(settings, header);
-export_receiver_config(settings, binary);
-text = fileread(header);
-assert(~isempty(strfind(text, 'static const RadarConfigParameters cfg = {')));
-assert(~isempty(strfind(text, ['.nCh = ' num2str(settings.ant.nElements) ','])));
-assert(~isempty(strfind(text, 'S(nCh)')));
-
-% On Linux, compile that exact header and compare every field, shape and payload.
+assert(exist(header, 'file') == 2);
 if isunix && system('command -v cc >/dev/null 2>&1') == 0
-    compiled = fullfile(folder, 'compiled.bin');
     source = fullfile(tests, 'receiver_header_probe.c');
-    command = ['cd ' shell_quote(folder) ' && cc -I. -std=c11 -pedantic-errors -Wall -Wextra -Werror ' ...
-               shell_quote(source) ' -o probe && ./probe compiled.bin'];
+    includes = fullfile(root, 'radar_receiver_linux', 'config');
+    command = ['cd ' shell_quote(folder) ' && cc -I. -I' shell_quote(includes) ...
+               ' -std=c11 -pedantic-errors -Wall -Wextra -Werror ' shell_quote(source) ' -o probe'];
     [status, output] = system(command);
-    assert(status == 0, ['C11 header probe failed: ' output]);
-    assert(isequal(read_bytes(compiled), read_bytes(binary)), 'Compiled C fields differ from the MATLAB binary records');
+    assert(status == 0, ['C11 catalog compilation failed: ' output]);
+    for i = 1:numel(settings.modes.available)
+        c = settings;
+        id = settings.modes.available(i);
+        if id ~= settings.modes.active
+            c.modes.active = id;
+            c = apply_radar_mode(c);
+        end
+        binary = fullfile(folder, 'expected.bin');
+        compiled = fullfile(folder, 'compiled.bin');
+        export_receiver_config(c, binary);
+        command = sprintf('cd %s && ./probe %d %d %s %s %s', shell_quote(folder), ...
+                          id, i - 1, shell_quote(c.modes.name), shell_quote(settings.modes.name), ...
+                          shell_quote(compiled));
+        [status, output] = system(command);
+        assert(status == 0, sprintf('Compiled catalog lookup failed for mode %d: %s', id, output));
+        assert(isequal(read_bytes(compiled), read_bytes(binary)), ...
+               sprintf('Receiver records differ for mode %d', id));
+    end
 else
     fprintf('  Compiler round-trip skipped (requires a Unix C11 compiler).\n');
 end
-
-% Shape and exceptional literals that do not all occur in the default radar configuration.
-fid = fopen(header, 'w');
-assert(fid >= 0);
-records = {{'signedZero', -0.0}, {'limits', [Inf, -Inf, NaN]}, {'empty', zeros(0, 3)}, ...
-           {'extremes', [realmax, realmin]}, {'scalarIQ', complex(2, -1)}, {'matrixIQ', complex([1 3; 2 4], [5 7; 6 8])}};
-write_receiver_config_header(fid, records);
-assert(fclose(fid) == 0);
-text = fileread(header);
-for expected = {'.signedZero = -0.0,', 'INFINITY, -INFINITY, NAN', 'double empty[1]', ...
-                '.empty = {0.0}', 'A(empty,0,0,3)', '1.7976931348623157e+308, 2.2250738585072014e-308', 'A(scalarIQ,1,1,1)', '2, -1', ...
-                'A(matrixIQ,1,2,2)', '1, 5, 2, 6', '3, 7, 4, 8'}
-    assert(~isempty(strfind(text, expected{1})), ['Missing from header: ' expected{1}]);
-end
 ok = true;
+end
+
+function restore_test_environment(folder, priorPath)
+path(priorPath);
+clear radar_config_mode_7;
+rmdir(folder, 's');
 end
 
 function arg = shell_quote(path)

@@ -43,6 +43,15 @@ else()
 endif()
 
 # ---------------------------------------------------------------------------
+# Compiled configuration catalog and the expression parser for --set overrides.
+# ---------------------------------------------------------------------------
+add_library(radar_values STATIC tools/catalog.c tools/mfile.c src/catalog_checksum.c)
+target_include_directories(radar_values PUBLIC config tools)
+target_compile_definitions(radar_values PRIVATE RADAR_SOURCE_DIR="${CMAKE_CURRENT_SOURCE_DIR}")
+if(NOT WIN32)
+    target_link_libraries(radar_values PUBLIC m)
+endif()
+
 # Receiver library
 # ---------------------------------------------------------------------------
 add_library(radar_core STATIC
@@ -71,7 +80,7 @@ if(RADAR_OPENMP)
     find_package(OpenMP COMPONENTS C)
 endif()
 find_package(Threads REQUIRED)
-target_link_libraries(radar_core PUBLIC Threads::Threads)
+target_link_libraries(radar_core PUBLIC Threads::Threads radar_values)
 if(WIN32)
     target_link_libraries(radar_core PUBLIC ws2_32)
 else()
@@ -121,7 +130,6 @@ if(WIN32)                                   # the program icon of radar_receiver
     target_sources(radar_receiver PRIVATE src/radar_receiver.rc)
 endif()
 target_link_libraries(radar_receiver PRIVATE radar_core radar_board)
-target_compile_definitions(radar_receiver PRIVATE RADAR_SOURCE_DIR="${CMAKE_CURRENT_SOURCE_DIR}")   # ../radar_config.m
 if(RADAR_QT_FOUND)
     target_compile_definitions(radar_receiver PRIVATE RADAR_WITH_QT)
     target_link_libraries(radar_receiver PRIVATE radar_ppi)
@@ -146,10 +154,8 @@ if(NOT WIN32)
     target_link_libraries(radar_ddc_files PUBLIC m)
 endif()
 
-# Radar Settings of the PPI: the settings of the radar modes from radar_config.m (mfile.c), the
-# receiver configuration of a new mode built at run time (export_config.c as a library) and the
-# board control thread (board_control.c)
-add_library(radar_board STATIC src/board_control.c src/radar_settings.c tools/export_config.c tools/mfile.c)
+# The PPI and board worker select modes and settings from the compiled catalog.
+add_library(radar_board STATIC src/board_control.c src/radar_settings.c tools/export_config.c)
 target_include_directories(radar_board PUBLIC src tools)
 target_compile_definitions(radar_board PRIVATE RADAR_EXPORT_LIBRARY)
 target_link_libraries(radar_board PUBLIC radar_core radar_ddc_files)
@@ -159,30 +165,25 @@ endif()
 
 # Sends the DDC files (ddc_<n>.mat) or a recorded stream (--record) over UDP
 # with the real PRI timing
-add_executable(radar_stream_send tools/stream_send.c tools/mfile.c)
-target_compile_definitions(radar_stream_send PRIVATE RADAR_SOURCE_DIR="${CMAKE_CURRENT_SOURCE_DIR}")
+add_executable(radar_stream_send tools/stream_send.c)
 target_link_libraries(radar_stream_send PRIVATE radar_core radar_ddc_files)
 
-# The receiver configuration from radar_config.m without MATLAB (the same file as
-# export_receiver_config.m): a run configuration "radar_export_config" in CLion.
-# Without arguments it reads ../radar_config.m and writes config/radar_config.h
-# of this project; see --help (--config-m, --out, --set "cfg.x = ...;").
-add_executable(radar_export_config tools/export_config.c tools/mfile.c)
-target_link_libraries(radar_export_config PRIVATE radar_ddc_files)
+# Export the native catalog or the active receiver records with optional overrides.
+add_executable(radar_export_config tools/export_config.c tools/catalog_write.c)
+target_link_libraries(radar_export_config PRIVATE radar_values radar_ddc_files)
 target_compile_definitions(radar_export_config PRIVATE RADAR_SOURCE_DIR="${CMAKE_CURRENT_SOURCE_DIR}")
 if(NOT WIN32)
     target_link_libraries(radar_export_config PRIVATE m)
 endif()
 
 # The DDC files of the simulator without MATLAB (as generate_ddc_files.m): a run
-# configuration "radar_generate_ddc" in CLion. It reads ../radar_config.m (and its
-# input files), simulates every active PRI up to the DDC output (targets, terrain
+# configuration "radar_generate_ddc" in CLion. It uses the compiled catalog and
+# input data, and simulates every active PRI up to the DDC output (targets, terrain
 # clutter, leakage, STC, noise, ADC, fixed-point DDC; PRIs in parallel with OpenMP)
 # and writes ddc_<n>.mat (and pulse_<n>.mat) as MATLAB does; see --help.
-add_executable(radar_generate_ddc tools/generate_ddc.c tools/mfile.c tools/mat_write.c)
+add_executable(radar_generate_ddc tools/generate_ddc.c tools/mat_write.c)
 target_include_directories(radar_generate_ddc PRIVATE tools)
-target_link_libraries(radar_generate_ddc PRIVATE radar_ddc_files)
-target_compile_definitions(radar_generate_ddc PRIVATE RADAR_SOURCE_DIR="${CMAKE_CURRENT_SOURCE_DIR}")
+target_link_libraries(radar_generate_ddc PRIVATE radar_values radar_ddc_files)
 if(ZLIB_FOUND)
     target_compile_definitions(radar_generate_ddc PRIVATE RADAR_HAVE_ZLIB)   # -v7: compressed MAT-files
     target_link_libraries(radar_generate_ddc PRIVATE ZLIB::ZLIB)
@@ -199,7 +200,7 @@ endif()
 # configuration "radar_live_sim" in CLion (until Ctrl+C; see --help and README "radar_live_sim").
 add_executable(radar_live_sim tools/generate_ddc.c)
 target_include_directories(radar_live_sim PRIVATE tools src)
-target_compile_definitions(radar_live_sim PRIVATE RADAR_LIVE_SIM RADAR_SOURCE_DIR="${CMAKE_CURRENT_SOURCE_DIR}")
+target_compile_definitions(radar_live_sim PRIVATE RADAR_LIVE_SIM)
 if(NOT WIN32)
     target_compile_definitions(radar_live_sim PRIVATE _POSIX_C_SOURCE=200809L)
 endif()
@@ -259,26 +260,22 @@ if(RADAR_BUILD_TESTS)
     # Capture logging: raw DDC files and empty detection records, read back
     add_test(NAME log_files COMMAND test_ddc_files --log ${CMAKE_CURRENT_SOURCE_DIR}/config/radar_config_1ch.bin)
 
-    # radar_export_config: the MATLAB subset of its interpreter, and the export of
-    # ../radar_config.m, processed by the core test
-    add_executable(test_mfile tests/test_mfile.c tools/mfile.c)
-    target_include_directories(test_mfile PRIVATE tools)
-    if(NOT WIN32)
-        target_link_libraries(test_mfile PRIVATE m)
-    endif()
+    # The optional source importer uses only files generated by its own test.
+    add_executable(test_mfile tests/test_mfile.c)
+    target_link_libraries(test_mfile PRIVATE radar_values)
     add_test(NAME mfile COMMAND test_mfile)
     add_test(NAME export_config COMMAND radar_export_config --quiet
              --out ${CMAKE_CURRENT_BINARY_DIR}/radar_config_exported.bin)
     add_test(NAME core_exported COMMAND test_core ${CMAKE_CURRENT_BINARY_DIR}/radar_config_exported.bin)
     set_tests_properties(export_config PROPERTIES FIXTURES_SETUP exported_config)
     set_tests_properties(core_exported tracker PROPERTIES FIXTURES_REQUIRED exported_config)
-    # options of radar_config.m exported and loaded by the capture receiver: one sub-pulse off, the sub-pulses on their
+    # Catalog options exported and loaded by the capture receiver: one sub-pulse off, the sub-pulses on their
     # own carriers with the clutter filter up to 50 km and a CPI of 96 pulses, the TOMHT tracker,
-    # the scan-to-scan PRF, radar mode 1, radar mode 7 with only the long pulse, radar mode 2 (short pulse sent at
+    # the scan-to-scan PRF, radar mode 1, a sparse mode list with only the long pulse, radar mode 2 (short pulse sent at
     # 11 us, receive windows set in the PRI), the Blackman Doppler window and "agility": stagger pair 3,
     # phase codes 2 / 4 and a manual DDC record (1800 samples from 0 us)
-    set(test_channels "cfg.rx.nChannelsUsedDbf = [8 4 7 2];")
-    foreach(variant IN ITEMS short_off long_off carriers tomht scan2scan lfm_mode mode7 mode2 blackman agility slc
+    set(test_channels "cfg.modes.available = [2 0]; cfg.modes.active = 2; cfg = apply_radar_mode(cfg); cfg.rx.nChannelsUsedDbf = [8 4 7 2]; cfg.board.replyPort = 15100;")
+    foreach(variant IN ITEMS short_off long_off carriers tomht scan2scan lfm_mode sparse_modes mode2 blackman agility slc
                              ce nufft channels windows)
         if(variant STREQUAL "short_off")
             set(stmt "cfg.wave.short.enable = false;")
@@ -292,7 +289,7 @@ if(RADAR_BUILD_TESTS)
             # scan-to-scan PRF: one set of slow-time settings per PRF, the switch (test_core)
             set(stmt "cfg.prf.mode = 'scan2scan';")
         elseif(variant STREQUAL "lfm_mode")
-            # radar mode 1 (LFM sub-pulses) selected after radar_config.m
+            # Select radar mode 1 (LFM sub-pulses) from the catalog.
             set(stmt "cfg.modes.active = 1; cfg = apply_radar_mode(cfg);")
         elseif(variant STREQUAL "mode2")
             # radar mode 2: every setting of its mode file (timing, receive windows, processing)
@@ -317,8 +314,8 @@ if(RADAR_BUILD_TESTS)
         elseif(variant STREQUAL "agility")
             set(stmt "cfg.prf.mode = 'staggered'; cfg.prf.staggerSet = 3; cfg.wave.short.codeIndex = 2; cfg.wave.long.codeIndex = 4; cfg.rx.manualDdc = true; cfg.rx.nDdc = 1800; cfg.rx.ddcT0_s = 0;")
         else()
-            # mode7: the last of the 8 modes, with only the long pulse (the short one switched off)
-            set(stmt "cfg.modes.available = [0 1 2 3 4 5 6 7]; cfg.modes.active = 7; cfg = apply_radar_mode(cfg); cfg.wave.short.enable = false;")
+            # An out-of-order list: number 2 is first, number 0 second.
+            set(stmt "cfg.modes.available = [2 0]; cfg.modes.active = 2; cfg = apply_radar_mode(cfg); cfg.wave.short.enable = false;")
         endif()
         add_test(NAME export_${variant} COMMAND radar_export_config --quiet --set "${stmt}"
                  --out ${CMAKE_CURRENT_BINARY_DIR}/radar_config_${variant}.bin)
@@ -329,17 +326,34 @@ if(RADAR_BUILD_TESTS)
     # Compile an independently exported header, then compare its named fields
     # and decoded channel mapping with the binary export of the same settings.
     set(channel_header "${CMAKE_CURRENT_BINARY_DIR}/test_channels.h")
-    file(GLOB config_inputs CONFIGURE_DEPENDS
-         "${CMAKE_CURRENT_SOURCE_DIR}/../modes/*.m" "${CMAKE_CURRENT_SOURCE_DIR}/../inputs/*.mat")
+    file(GLOB config_inputs CONFIGURE_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/../inputs/*.mat")
     add_custom_command(OUTPUT "${channel_header}"
         COMMAND radar_export_config --quiet --set "${test_channels}" --out "${channel_header}"
-        DEPENDS radar_export_config "${CMAKE_CURRENT_SOURCE_DIR}/../radar_config.m" ${config_inputs}
+        DEPENDS radar_export_config ${config_inputs}
         VERBATIM)
-    add_executable(test_config_header tests/test_config_header.c src/config_default.c "${channel_header}")
+    add_executable(test_config_header EXCLUDE_FROM_ALL tests/test_config_header.c tools/catalog.c "${channel_header}")
     target_compile_definitions(test_config_header PRIVATE RADAR_CONFIG_HEADER="${channel_header}")
     target_link_libraries(test_config_header PRIVATE radar_core)
     add_test(NAME exported_header COMMAND test_config_header ${CMAKE_CURRENT_BINARY_DIR}/radar_config_channels.bin)
-    set_tests_properties(exported_header PROPERTIES FIXTURES_REQUIRED exported_channels)
+    # Rebuild against an edited source field with stale precomputed records.
+    set(edited_header "${CMAKE_CURRENT_BINARY_DIR}/test_edited_catalog.h")
+    add_custom_command(OUTPUT "${edited_header}"
+        COMMAND ${CMAKE_COMMAND} "-DINPUT=${CMAKE_CURRENT_SOURCE_DIR}/config/radar_config.h"
+                "-DOUTPUT=${edited_header}" -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/edited_catalog.cmake"
+        DEPENDS config/radar_config.h tests/edited_catalog.cmake
+        VERBATIM)
+    add_executable(test_edited_config EXCLUDE_FROM_ALL tests/test_edited_config.c tools/catalog.c "${edited_header}")
+    target_compile_definitions(test_edited_config PRIVATE RADAR_CONFIG_HEADER="${edited_header}"
+                               RADAR_SOURCE_DIR="${CMAKE_CURRENT_SOURCE_DIR}")
+    target_link_libraries(test_edited_config PRIVATE radar_board)
+    add_test(NAME edited_catalog COMMAND test_edited_config)
+    # These fixtures exercise the shipped default profile. A build with a user's
+    # own mode IDs or antenna count must never evaluate the test-only settings.
+    add_test(NAME build_catalog_tests COMMAND ${CMAKE_COMMAND} --build "${CMAKE_BINARY_DIR}"
+             --config "$<CONFIG>" --target test_config_header test_edited_config)
+    set_tests_properties(build_catalog_tests PROPERTIES FIXTURES_SETUP catalog_tests_built)
+    set_tests_properties(exported_header PROPERTIES FIXTURES_REQUIRED "exported_channels;catalog_tests_built")
+    set_tests_properties(edited_catalog PROPERTIES FIXTURES_REQUIRED catalog_tests_built)
     add_test(NAME tracker_tomht COMMAND test_tracker ${CMAKE_CURRENT_BINARY_DIR}/radar_config_tomht.bin)
     set_tests_properties(tracker_tomht PROPERTIES FIXTURES_REQUIRED exported_tomht)
     # radar_generate_ddc: a few PRIs of the default configuration (targets, terrain clutter,
@@ -348,12 +362,15 @@ if(RADAR_BUILD_TESTS)
              --out ${CMAKE_CURRENT_BINARY_DIR}/generated_ddc --set "cfg.sim.sectors_deg = [42 43];")
     add_test(NAME generated_ddc_files COMMAND test_ddc_files ${CMAKE_CURRENT_BINARY_DIR}/generated_ddc 24)
     set_tests_properties(generate_ddc PROPERTIES FIXTURES_SETUP generated_ddc)
-    set_tests_properties(generated_ddc_files PROPERTIES FIXTURES_REQUIRED generated_ddc)
+    add_test(NAME stream_default_format COMMAND radar_stream_send ${CMAKE_CURRENT_BINARY_DIR}/generated_ddc
+             --no-board --port 50470 --speed 0 --quiet)
+    set_tests_properties(generated_ddc_files stream_default_format PROPERTIES FIXTURES_REQUIRED generated_ddc)
+    set_tests_properties(stream_default_format PROPERTIES PASS_REGULAR_EXPRESSION "Sent [0-9]+ datagrams, 4 PRIs")
 
-    # the board commands and the Radar Settings (localhost, radar_config.m of this project)
+    # Board commands and Radar Settings on a loopback board.
     add_executable(test_board tests/test_board.c)
     target_link_libraries(test_board PRIVATE radar_board)
-    add_test(NAME board COMMAND test_board ${CMAKE_CURRENT_SOURCE_DIR}/../radar_config.m)
+    add_test(NAME board COMMAND test_board)
     # radar_live_sim: a short run (fidelity fast, one element, no board) and a VBDR run of the full simulation
     add_test(NAME live_sim_fast COMMAND radar_live_sim --quiet --no-board --fidelity fast --max-pulses 300 --port 50471
              --set "cfg.ant.nElements = 1;" --set "cfg.clutter.enable = false;")
@@ -391,7 +408,6 @@ if(RADAR_BUILD_TESTS)
         set_target_properties(test_ppi_interactive PROPERTIES AUTORCC ON)
         target_include_directories(test_ppi_interactive PRIVATE src)
         target_link_libraries(test_ppi_interactive PRIVATE Qt${QT_VERSION_MAJOR}::Widgets Threads::Threads radar_board)
-        target_compile_definitions(test_ppi_interactive PRIVATE RADAR_SOURCE_DIR="${CMAKE_CURRENT_SOURCE_DIR}")
         add_test(NAME ppi_interactive COMMAND test_ppi_interactive ${CMAKE_CURRENT_BINARY_DIR})
         set_tests_properties(ppi_interactive PROPERTIES ENVIRONMENT "QT_QPA_PLATFORM=offscreen")
         radar_deploy_qt(test_ppi_interactive)

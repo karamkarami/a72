@@ -34,8 +34,54 @@ static void write_file(const char *path, const char *s)
     fclose(f);
 }
 
+/* Mode IDs are labels. Switching removes mode-owned leaves and preserves
+ * edits to shared settings, including siblings in the same nested struct. */
+static void test_native_catalog(void)
+{
+    const RadarCatalogField general[] = {
+        {"demo.shared", {.kind = RADAR_STRING, .text = "common"}},
+        {"demo.shadowed", {.kind = RADAR_STRING, .text = "default"}}
+    };
+    const RadarCatalogField first[] = {
+        {"demo.first", {.kind = RADAR_STRING, .text = "first"}},
+        {"demo.shadowed", {.kind = RADAR_STRING, .text = "mode seven"}}
+    };
+    const RadarCatalogField second[] = {{"demo.second", {.kind = RADAR_STRING, .text = "second"}}};
+    const RadarCatalogMode modes[] = {
+        {.number = 7, .name = "seven", .settings = {.count = 2, .fields = first}},
+        {.number = 3, .name = "three", .settings = {.count = 1, .fields = second}}
+    };
+    RadarCatalog catalog = {.general = {.count = 2, .fields = general}, .activeMode = 7,
+                            .activeName = "seven", .modeCount = 2, .modes = modes};
+    char err[256];
+    const char *change[] = {"cfg.demo.shared = 'edited'; cfg.modes.active = 3; cfg = apply_radar_mode(cfg);"};
+    MValue *v = radar_catalog_eval_from(&catalog, change, 1, err, sizeof err);
+    CHECK(v != NULL);
+    if (v) {
+        const MValue *ids = mvalue_get(v, "modes.available");
+        CHECK(ids && ids->cols == 2 && ids->re[0] == 7 && ids->re[1] == 3);
+        CHECK(scalar(v, "modes.active") == 3 && !strcmp(text(v, "modes.name"), "three"));
+        CHECK(!mvalue_get(v, "demo.first") && !strcmp(text(v, "demo.second"), "second"));
+        CHECK(!strcmp(text(v, "demo.shared"), "edited") && !strcmp(text(v, "demo.shadowed"), "default"));
+        mvalue_free(v);
+    }
+    const char *bad[] = {"cfg.modes.active = 6; cfg = apply_radar_mode(cfg);"};
+    CHECK(!radar_catalog_eval_from(&catalog, bad, 1, err, sizeof err) && strstr(err, "modes.active"));
+    const char *duplicate[] = {"cfg.modes.available = [7 3 3];"};
+    CHECK(!radar_catalog_eval_from(&catalog, duplicate, 1, err, sizeof err) && strstr(err, "duplicate"));
+    const char *mixed[] = {"cfg.modes.active = 3;"};
+    CHECK(!radar_catalog_eval_from(&catalog, mixed, 1, err, sizeof err) && strstr(err, "apply_radar_mode"));
+    const char *invalidMatrix[] = {"cfg.demo.bad = [2 [1; 3 4]];"};
+    CHECK(!radar_catalog_eval_from(&catalog, invalidMatrix, 1, err, sizeof err) && strstr(err, "dimensions"));
+    const char *truncated[] = {"cfg.demo.bad = [2; 3 "};
+    CHECK(!radar_catalog_eval_from(&catalog, truncated, 1, err, sizeof err) && err[0]);
+    catalog.activeName = "wrong";
+    CHECK(!radar_catalog_eval_from(&catalog, NULL, 0, err, sizeof err) && strstr(err, "activeName"));
+}
+
 int main(void)
 {
+    test_native_catalog();
     const char *path = "test_mfile_config.m";
     write_file(path,
         "function cfg = test_mfile_config()\n"

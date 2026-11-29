@@ -3,7 +3,7 @@
  * board_control.c):
  *   1) the texts of the commands and answers (the slides) and their parsing
  *   2) the simulator as the board (board_sim_*) and the client (board_link_*) over localhost
- *   3) the settings of the modes of radar_config.m (argv[1])
+ *   3) the settings, names and identifiers of the compiled modes
  *   4) the control thread with the simulated board: check at the start, a phase code, a mode
  *      change (new receiver configuration), memory of a mode, export / import, reset, and a
  *      board that does not answer; grouped auxiliary STC/gain with per-register feedback
@@ -108,9 +108,8 @@ static void check_channels(const int state[4], int mainItem, int j1, int j2, int
     }
 }
 
-int main(int argc, char **argv)
+int main(void)
 {
-    const char *mPath = argc > 1 ? argv[1] : "../radar_config.m";
     char buf[160], err[1024];
     int w, a, v;
     uint32_t r;
@@ -159,10 +158,28 @@ int main(int argc, char **argv)
         CHECK(g_sim != NULL);
     }
 
-    /* 3) the modes of radar_config.m */
+    /* 3) Per-mode settings are addressed by compiled mode ID, independently of table order. */
+    const char *selection[] = {
+        "cfg.modes.available = [2 0]; cfg.modes.active = 2; cfg = apply_radar_mode(cfg);",
+        "cfg.modes.name = 'active override'; cfg.ant.availableRpm = [6 8]; cfg.ant.rpm = 8;"
+    };
+    BoardInfo sub;
+    CHECK(board_info_load(radar_catalog(), selection, 2, &sub, err, sizeof err) == 0);
+    CHECK(sub.activeMode == 2 && sub.nModes == 2 && sub.modes[0].mode == 2 && sub.modes[1].mode == 0);
+    CHECK(!strcmp(sub.modes[0].name, "active override") && !strcmp(sub.modes[1].name, "medium_mode"));
+    CHECK(sub.modes[0].nRpm == 2 && sub.modes[0].rpms[1] == 8 && sub.modes[0].defaults.rpm == 8);
+    CHECK(sub.modes[1].rpms[1] == 12 && board_mode_info(&sub, 1) == NULL);
+    RadarConfig custom = {0};
+    CHECK(board_build_config(&sub, 2, &sub.modes[0].defaults, &custom, err, sizeof err) == 0);
+    CHECK(custom.radarMode == 2 && !strcmp(custom.radarModeName, "active override") && fabs(custom.rate_dps - 48) < 1e-6);
+    radar_config_free(&custom);
+
+    /* A per-instance source distinguishes the live catalog from a fresh global lookup.
+     * Its immutable shared fields and all profiles stay accessible across mode changes. */
+    const RadarCatalog source = *radar_catalog();
     BoardInfo bi;
     const char *sets[3] = { "cfg.board.host = '127.0.0.1';", "cfg.board.port = 50211;", "cfg.board.replyPort = 50212;" };
-    if (board_info_load(mPath, sets, 3, &bi, err, sizeof err) != 0) {
+    if (board_info_load(&source, sets, 3, &bi, err, sizeof err) != 0) {
         printf("board_info_load: %s\nFAIL\n", err);
         return 1;
     }
@@ -184,6 +201,9 @@ int main(int argc, char **argv)
     RadarConfig cfg0;
     memset(&cfg0, 0, sizeof cfg0);
     CHECK(board_build_config(&bi, 0, &m0->defaults, &cfg0, err, sizeof err) == 0);
+    CHECK(cfg0.radarMode == 0 && !strcmp(cfg0.radarModeName, m0->name));
+    CHECK(cfg0.catalog == &source && cfg0.catalog->general.count > 0 && cfg0.catalog->modeCount == 3);
+    CHECK(cfg0.catalog && cfg0.catalog->modes[2].number == 2 && cfg0.catalog->modes[2].settings.count > 0);
     ModeSettings cur;
     board_settings_of_config(&bi, &cfg0, &cur);
     CHECK(cur.code == 1 && cur.f1_MHz == 170 && cur.f2_MHz == 170 && fabs(cur.rpm - 6) < 1e-9);
@@ -269,7 +289,10 @@ int main(int argc, char **argv)
     board_control_request(bc, BOARD_REQ_SET, BOARD_MODE, 2, NULL);           /* long-range mode */
     wait_idle(bc, &st);
     CHECK(st.mode == 2 && board_sim_register(g_sim, 0x00) == 2 && st.cur.code == 0);
-    CHECK(board_control_take_config(bc, &next, &mode, NULL) && mode == 2 && next.radarMode == 2 && next.nDdc == 3556);
+    CHECK(board_control_take_config(bc, &next, &mode, NULL) && mode == 2 && next.radarMode == 2 &&
+          !strcmp(next.radarModeName, "long_range_mode") && next.nDdc == 3556);
+    CHECK(next.catalog == &source && next.catalog == cfg0.catalog && next.catalog->modeCount == 3 && next.catalog->modes[0].number == 0);
+    CHECK(cfg0.radarMode == 0 && !strcmp(cfg0.radarModeName, "medium_mode"));
     radar_config_free(&next);
 
     board_control_request(bc, BOARD_REQ_SET, BOARD_MODE, 0, NULL);           /* back: the kept settings */
@@ -278,7 +301,8 @@ int main(int argc, char **argv)
     CHECK(board_sim_register(g_sim, 0x01) == 3);
     check_channels(st.cur.stc, BOARD_STC_MAIN, 2, 2, 2);
     check_channels(st.cur.gain, BOARD_GAIN_MAIN, 3, 4, 3);
-    CHECK(board_control_take_config(bc, &next, &mode, NULL) && mode == 0 && next.codeIndex[1] == 3);
+    CHECK(board_control_take_config(bc, &next, &mode, NULL) && mode == 0 &&
+          !strcmp(next.radarModeName, "medium_mode") && next.codeIndex[1] == 3 && next.catalog == &source);
     radar_config_free(&next);
 
     board_control_request(bc, BOARD_REQ_SET, BOARD_OPMODE, 3, NULL);

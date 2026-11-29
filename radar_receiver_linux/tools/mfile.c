@@ -1,6 +1,6 @@
 /*
- * mfile.c - evaluates a MATLAB configuration function such as radar_config.m
- * (see mfile.h for what is supported).
+ * Evaluate inline overrides on native catalog values or explicitly imported source files.
+ * See mfile.h for the supported expressions.
  *
  * The text is split into tokens (lexer), which a recursive-descent parser
  * evaluates statement by statement: assignments store the value of the right
@@ -10,8 +10,7 @@
  * [ ] and { } a space separates elements ([1 -2 1] has three, [1 - 2] one),
  * a newline or ';' separates rows.
  *
- * Errors end the evaluation (longjmp back to mfile_eval, which frees what it
- * can; the program then stops anyway).
+ * A parser error ends the current evaluation and returns a diagnostic to the caller.
  */
 #if defined(_WIN32) && !defined(_CRT_SECURE_NO_WARNINGS)
 #  define _CRT_SECURE_NO_WARNINGS
@@ -20,6 +19,7 @@
 #include "mfile.h"
 
 #include <ctype.h>
+#include <limits.h>
 #include <math.h>
 #include <setjmp.h>
 #include <stdarg.h>
@@ -57,6 +57,7 @@ static MValue *mv_new(int type)
 {
     MValue *v = xmalloc(sizeof *v);
     v->type = type;
+    v->appliedMode = -1;
     return v;
 }
 
@@ -113,6 +114,7 @@ void mvalue_free(MValue *v)
 static MValue *mv_copy(const MValue *v)
 {
     MValue *c = mv_new(v->type);
+    c->appliedMode = v->appliedMode;
     c->rows = v->rows;
     c->cols = v->cols;
     if (v->re) {
@@ -181,6 +183,16 @@ typedef struct {
 } Token;
 
 typedef struct {
+    MValue **items;
+    int count, capacity;
+} ValueList;
+
+typedef struct MatrixTemps {
+    ValueList rows, elements;
+    struct MatrixTemps *outer;
+} MatrixTemps;
+
+typedef struct {
     Token  *tok;
     int     n, cap, pos;
     const char *source;  /* file name or "--set" for messages                  */
@@ -191,6 +203,7 @@ typedef struct {
     MValue **vars;
     char   outName[64];
     const char *filePath;
+    const RadarCatalog *catalog;  /* native evaluation uses compiled modes and never opens scripts */
     int     ctx[64];     /* 1 inside [ ] or { } (spaces separate elements)       */
     int     depth;
     int     lexLine;     /* line of the lexer (errors before the tokens exist)    */
@@ -200,6 +213,7 @@ typedef struct {
     /* a function file called from another file: the values of its input arguments */
     MValue **callArgs;
     int     nCallArgs;
+    MatrixTemps *matrix;  /* temporary rows/elements owned by nested matrix literals */
 } Parser;
 
 /* Directories of addpath(...) (the MATLAB path; function files are looked up
@@ -216,6 +230,20 @@ static void path_clear(void)
     g_nPathDirs = 0;
 }
 
+static void free_value_list(ValueList *list)
+{
+    for (int i = 0; i < list->count; i++) mvalue_free(list->items[i]);
+    free(list->items);
+}
+
+static void finish_matrix(Parser *p)
+{
+    MatrixTemps *matrix = p->matrix;
+    free_value_list(&matrix->elements);
+    free_value_list(&matrix->rows);
+    p->matrix = matrix->outer;
+}
+
 static void fail(Parser *p, const char *fmt, ...)
 {
     char msg[400];
@@ -225,6 +253,7 @@ static void fail(Parser *p, const char *fmt, ...)
     va_end(ap);
     const int line = p->tok && p->pos < p->n ? p->tok[p->pos].line : p->lexLine;
     if (p->err && p->errLen) snprintf(p->err, p->errLen, "%s:%d: %s", p->source, line, msg);
+    while (p->matrix) finish_matrix(p);
     longjmp(p->jb, 1);
 }
 
@@ -748,8 +777,197 @@ done:
     return y;
 }
 
+/* Convert immutable C catalog settings into the mutable value tree used by
+ * the existing configuration consumers and their command-line overrides. */
+static MValue *native_struct(void)
+{
+    MValue *v = mv_new(MV_STRUCT);
+    v->rows = v->cols = 1;
+    return v;
+}
+
+static int put_field(MValue *root, const char *path, MValue *value)
+{
+    if (!value) return 0;
+    while (root && root->type == MV_STRUCT && path && *path) {
+        char part[128];
+        const char *dot = strchr(path, '.');
+        size_t length = dot ? (size_t)(dot - path) : strlen(path);
+        if (!length || length >= sizeof part) break;
+        memcpy(part, path, length);
+        part[length] = '\0';
+        MValue **slot = struct_slot(root, part, 1);
+        if (!dot) {
+            mvalue_free(*slot);
+            *slot = value;
+            return 1;
+        }
+        if (!*slot) *slot = native_struct();
+        root = *slot;
+        path = dot + 1;
+    }
+    mvalue_free(value);
+    return 0;
+}
+
+/* Drop one owned leaf, retaining sibling fields (including common overrides). */
+static void drop_field(MValue *root, const char *path)
+{
+    if (root->type != MV_STRUCT) return;
+    const char *dot = strchr(path, '.');
+    const size_t length = dot ? (size_t)(dot - path) : strlen(path);
+    for (int i = 0; i < root->nFields; i++) {
+        if (strlen(root->names[i]) != length || strncmp(root->names[i], path, length)) continue;
+        if (dot) {
+            drop_field(root->fields[i], dot + 1);
+            if (root->fields[i]->type != MV_STRUCT || root->fields[i]->nFields) return;
+        }
+        free(root->names[i]);
+        mvalue_free(root->fields[i]);
+        size_t tail = (size_t)(--root->nFields - i);
+        memmove(&root->names[i], &root->names[i + 1], tail * sizeof *root->names);
+        memmove(&root->fields[i], &root->fields[i + 1], tail * sizeof *root->fields);
+        return;
+    }
+}
+
+static int put_group(MValue *v, RadarCatalogGroup group);
+
+static MValue *native_value(const RadarCatalogValue *field)
+{
+    if (field->rows < 0 || field->cols < 0 || (field->rows && field->cols > INT_MAX / field->rows)) return NULL;
+    const int count = field->rows * field->cols;
+    switch (field->kind) {
+    case RADAR_NUMBER: {
+        if (count && !field->numbers) return NULL;
+        MValue *v = mv_num(field->rows, field->cols);
+        if (count) memcpy(v->re, field->numbers, (size_t)count * sizeof(double));
+        return v;
+    }
+    case RADAR_STRING:
+        return field->text ? mv_str(field->text) : NULL;
+    case RADAR_PATH: {
+        if (!field->text) return NULL;
+        const char *root = radar_catalog_data_root();
+        const size_t size = strlen(root) + strlen(field->text) + 2;
+        char *path = xmalloc(size);
+        snprintf(path, size, "%s/%s", root, field->text);
+        MValue *v = mv_str(path);
+        free(path);
+        return v;
+    }
+    case RADAR_CELL: {
+        if (count && !field->items) return NULL;
+        MValue *v = mv_new(MV_CELL);
+        v->rows = field->rows;
+        v->cols = field->cols;
+        v->cells = xmalloc((size_t)count * sizeof *v->cells);
+        for (int i = 0; i < count; i++) {
+            v->cells[i] = native_value(&field->items[i]);
+            if (!v->cells[i]) { mvalue_free(v); return NULL; }
+        }
+        return v;
+    }
+    case RADAR_STRUCT: {
+        MValue *v = native_struct();
+        if (!put_group(v, field->members)) { mvalue_free(v); return NULL; }
+        return v;
+    }
+    }
+    return NULL;
+}
+
+static int put_group(MValue *v, RadarCatalogGroup group)
+{
+    if (group.count && !group.fields) return 0;
+    for (size_t i = 0; i < group.count; i++) {
+        const RadarCatalogField *field = &group.fields[i];
+        MValue *value = native_value(&field->value);
+        if (!value || !put_field(v, field->path, value)) return 0;
+    }
+    return 1;
+}
+
+static const RadarCatalogMode *find_mode(const RadarCatalog *catalog, double number)
+{
+    for (size_t i = 0; i < catalog->modeCount; i++)
+        if (number == catalog->modes[i].number) return &catalog->modes[i];
+    return NULL;
+}
+
+/* The chosen ID and its availability can be overridden in an inline statement.
+ * Validate them before applying a mode and before handing the result to a caller. */
+static const char *selection_error(const RadarCatalog *catalog, const MValue *v, const RadarCatalogMode **mode)
+{
+    const MValue *available = mvalue_get(v, "modes.available");
+    const MValue *active = mvalue_get(v, "modes.active");
+    if (!available || available->type != MV_NUM || numel(available) < 1 || numel(available) > 8 ||
+        (available->cols != 1 && available->rows != 1))
+        return "cfg.modes.available must list 1 to 8 mode IDs";
+    if (!active || active->type != MV_NUM || numel(active) != 1) return "cfg.modes.active must be a scalar mode ID";
+    *mode = NULL;
+    for (int i = 0; i < numel(available); i++) {
+        const double id = available->re[i];
+        const RadarCatalogMode *m = find_mode(catalog, id);
+        if (!m) return "cfg.modes.available includes a mode not present in the compiled catalog";
+        for (int j = 0; j < i; j++)
+            if (available->re[j] == id) return "cfg.modes.available contains duplicate mode IDs";
+        if (active->re[0] == id) *mode = m;
+    }
+    return *mode ? NULL : "cfg.modes.active is not in cfg.modes.available";
+}
+
+static int put_mode(MValue *v, const RadarCatalogMode *mode)
+{
+    if (!put_group(v, mode->settings) || !put_field(v, "modes.name", mv_str(mode->name))) return 0;
+    v->appliedMode = mode->number;
+    return 1;
+}
+
+static MValue *apply_compiled_mode(const RadarCatalog *catalog, MValue *v)
+{
+    const RadarCatalogMode *mode = NULL;
+    const char *error = selection_error(catalog, v, &mode);
+    if (error) return mv_uneval(error);
+    MValue *result = mv_copy(v);
+    const RadarCatalogMode *old = find_mode(catalog, v->appliedMode);
+    if (old && old != mode) {
+        for (size_t i = 0; i < old->settings.count; i++) drop_field(result, old->settings.fields[i].path);
+        /* A per-mode field may shadow a catalog default in a manually edited header. */
+        for (size_t i = 0; i < catalog->general.count; i++) {
+            const RadarCatalogField *field = &catalog->general.fields[i];
+            if (!mvalue_get(result, field->path) && !put_field(result, field->path, native_value(&field->value))) {
+                mvalue_free(result);
+                return mv_uneval("invalid common field in compiled configuration");
+            }
+        }
+    }
+    if (put_mode(result, mode)) return result;
+    mvalue_free(result);
+    return mv_uneval("invalid fields in compiled mode");
+}
+
+static MValue *initial_catalog(const RadarCatalog *catalog)
+{
+    const char *error = radar_catalog_metadata_error(catalog);
+    if (error) return mv_uneval(error);
+    const RadarCatalogMode *active = find_mode(catalog, catalog->activeMode);
+    MValue *available = mv_num(1, (int)catalog->modeCount);
+    for (size_t i = 0; i < catalog->modeCount; i++) available->re[i] = catalog->modes[i].number;
+    MValue *v = native_struct();
+    if (put_field(v, "modes.available", available) && put_group(v, catalog->general) &&
+        put_field(v, "modes.active", mv_scalar(active->number)) && put_mode(v, active)) return v;
+    mvalue_free(v);
+    return mv_uneval("invalid fields in compiled configuration");
+}
+
+
 static MValue *call(Parser *p, const char *f, MValue **a, int n)
 {
+    if (p->catalog && !strcmp(f, "apply_radar_mode")) {
+        if (n != 1 || a[0]->type != MV_STRUCT) return mv_uneval("apply_radar_mode expects one configuration struct");
+        return apply_compiled_mode(p->catalog, a[0]);
+    }
     /* constants and constructors */
     if (!strcmp(f, "pi")) return mv_scalar(PI);
     if (!strcmp(f, "eps")) return mv_scalar(2.220446049250313e-16);
@@ -868,6 +1086,7 @@ static MValue *call(Parser *p, const char *f, MValue **a, int n)
         return call(p, name, a + 1, n - 1);
     }
     if (!strcmp(f, "addpath")) {                          /* the directories of the MATLAB path */
+        if (p->catalog) return mv_uneval("compiled configuration has no script search path");
         for (int i = 0; i < n; i++) {
             const char *d = str_arg(p, a, n, i, f)->str;
             if (d[0] == '-') continue;                    /* addpath(dir, '-end') */
@@ -880,7 +1099,7 @@ static MValue *call(Parser *p, const char *f, MValue **a, int n)
     if (!strcmp(f, "rmpath") || !strcmp(f, "warning") || !strcmp(f, "disp") ||
         !strcmp(f, "fprintf") || !strcmp(f, "rng"))
         return mv_uneval("(no value)");
-    {                                                     /* a function file on the path (e.g. a mode file) */
+    if (!p->catalog) {                                   /* explicitly requested source-file import */
         char path[1200];
         if (find_function_file(p, f, path, sizeof path)) return eval_function_file(p, path, a, n);
     }
@@ -988,45 +1207,55 @@ static MValue *index_value(Parser *p, MValue *x, MValue **ix, int n, int brace)
     return y;
 }
 
+static void append_value(ValueList *list, MValue *item)
+{
+    if (list->count == list->capacity) {
+        list->capacity = list->capacity ? 2 * list->capacity : 8;
+        list->items = realloc(list->items, sizeof *list->items * (size_t)list->capacity);
+        if (!list->items) { fprintf(stderr, "out of memory\n"); exit(3); }
+    }
+    list->items[list->count++] = item;
+}
+
+static MValue *concat_list(Parser *p, ValueList *list, int dim, int cell)
+{
+    int count = list->count;
+    list->count = 0;   /* concat takes ownership, including on dimension errors */
+    return concat(p, list->items, count, dim, cell);
+}
+
 static MValue *matrix_literal(Parser *p, const char *close, int cell)
 {
-    MValue **rows = NULL, **elems = NULL;
-    int nRows = 0, nElems = 0, capR = 0, capE = 0;
+    MatrixTemps temps = {.outer = p->matrix};
+    p->matrix = &temps;
     push_ctx(p, 1);
     for (;;) {
         while (cur(p)->type == T_NL || is_op(cur(p), ";")) {
-            if (nElems > 0) {                            /* end of a row */
-                if (nRows == capR) { capR = capR ? 2 * capR : 8; rows = realloc(rows, sizeof(MValue *) * (size_t)capR); }
-                rows[nRows++] = concat(p, elems, nElems, 2, cell);
-                nElems = 0;
-            }
+            if (temps.elements.count)
+                append_value(&temps.rows, concat_list(p, &temps.elements, 2, cell));
             p->pos++;
         }
         if (accept(p, close)) break;
         if (cur(p)->type == T_EOF) fail(p, "'%s' expected", close);
         MValue *e = expr(p);
-        if (cell) {                                      /* every element is a cell */
+        if (cell) {
             MValue *c = mv_new(MV_CELL);
             c->rows = c->cols = 1;
             c->cells = xmalloc(sizeof(MValue *));
             c->cells[0] = e;
             e = c;
         }
-        if (nElems == capE) { capE = capE ? 2 * capE : 8; elems = realloc(elems, sizeof(MValue *) * (size_t)capE); }
-        elems[nElems++] = e;
+        append_value(&temps.elements, e);
         if (accept(p, ",")) continue;
         const Token *t = cur(p);
         if (t->type == T_NL || is_op(t, ";") || is_op(t, close)) continue;
         if (!t->space) fail(p, "unexpected '%s' in [ ] or { }", t->type == T_OP ? t->text : t->s ? t->s : "token");
     }
-    if (nElems > 0) {
-        if (nRows == capR) { capR = capR ? 2 * capR : 8; rows = realloc(rows, sizeof(MValue *) * (size_t)capR); }
-        rows[nRows++] = concat(p, elems, nElems, 2, cell);
-    }
+    if (temps.elements.count)
+        append_value(&temps.rows, concat_list(p, &temps.elements, 2, cell));
     p->depth--;
-    MValue *y = concat(p, rows, nRows, 1, cell);
-    free(rows);
-    free(elems);
+    MValue *y = concat_list(p, &temps.rows, 1, cell);
+    finish_matrix(p);
     return y;
 }
 
@@ -1351,21 +1580,24 @@ static void free_tokens(Parser *p)
     p->n = p->cap = p->pos = 0;
 }
 
-static char *read_text(const char *path)
+static char *read_text(const char *path, char *err, size_t errLen)
 {
     FILE *f = fopen(path, "rb");
-    if (!f) return NULL;
-    fseek(f, 0, SEEK_END);
-    long size = ftell(f);
-    fseek(f, 0, SEEK_SET);
-    char *text = xmalloc((size_t)(size > 0 ? size : 0) + 1);
-    if (size > 0 && fread(text, 1, (size_t)size, f) != (size_t)size) {
-        fclose(f);
-        free(text);
+    if (!f) {
+        if (err && errLen) snprintf(err, errLen, "cannot open %s", path);
         return NULL;
     }
+    char *text = NULL;
+    const long size = fseek(f, 0, SEEK_END) == 0 ? ftell(f) : -1;
+    if (size >= 0 && fseek(f, 0, SEEK_SET) == 0) {
+        text = xmalloc((size_t)size + 1);
+        if (fread(text, 1, (size_t)size, f) != (size_t)size) {
+            free(text);
+            text = NULL;
+        }
+    }
     fclose(f);
-    text[size > 0 ? size : 0] = '\0';
+    if (!text && err && errLen) snprintf(err, errLen, "cannot read %s", path);
     return text;
 }
 
@@ -1387,7 +1619,7 @@ static MValue *eval_function_file(Parser *caller, const char *path, MValue **arg
     q.callArgs = args;
     q.nCallArgs = n;
     err[0] = '\0';
-    char *text = read_text(path);
+    char *text = read_text(path, NULL, 0);
     if (!text) fail(caller, "cannot read %s", path);
     g_callDepth++;
     if (setjmp(q.jb) == 0) {
@@ -1416,67 +1648,90 @@ static MValue *eval_function_file(Parser *caller, const char *path, MValue **arg
     return result;
 }
 
-MValue *mfile_eval(const char *path, const char *const *extra, int nExtra, char *err, size_t errLen)
+/* Both the optional source importer and the native catalog accept the same
+ * inline assignment syntax. Only the explicit source importer reads files. */
+static MValue *evaluate(const RadarCatalog *catalog, const char *path, const char *source,
+                        const char *const *sets, int nSets, char *err, size_t errLen)
 {
-    Parser p;
+    Parser *p = xmalloc(sizeof *p);   /* store parser state across longjmp */
     MValue *volatile result = NULL;
-    memset(&p, 0, sizeof p);
-    p.err = err;
-    p.errLen = errLen;
-    p.filePath = path;
-    strcpy(p.outName, "cfg");
+    p->catalog = catalog;
+    p->err = err;
+    p->errLen = errLen;
+    p->source = path;
+    p->filePath = path;
+    p->lineBase = 1;
+    strcpy(p->outName, "cfg");
     if (err && errLen) err[0] = '\0';
-    path_clear();
-    g_callDepth = 0;
-
-    FILE *f = fopen(path, "rb");
-    if (!f) {
-        if (err && errLen) snprintf(err, errLen, "cannot open %s", path);
-        return NULL;
-    }
-    fseek(f, 0, SEEK_END);
-    long size = ftell(f);
-    fseek(f, 0, SEEK_SET);
-    char *text = xmalloc((size_t)(size > 0 ? size : 0) + 1);
-    if (size > 0 && fread(text, 1, (size_t)size, f) != (size_t)size) {
-        fclose(f);
-        free(text);
-        if (err && errLen) snprintf(err, errLen, "cannot read %s", path);
-        return NULL;
-    }
-    fclose(f);
-    text[size > 0 ? size : 0] = '\0';
-
-    if (setjmp(p.jb) == 0) {
-        p.source = path;
-        p.lineBase = 1;
-        lex(&p, text);
-        run(&p);
-        free_tokens(&p);
-        for (int i = 0; i < nExtra; i++) {
-            char src[32];
-            snprintf(src, sizeof src, "--set %d", i + 1);
-            p.source = src;
-            p.lineBase = 1;
-            p.depth = 0;
-            lex(&p, extra[i]);
-            run(&p);
-            free_tokens(&p);
-            p.source = path;
+    if (setjmp(p->jb) == 0) {
+        if (catalog) {
+            MValue **slot = var_slot(p, "cfg");
+            *slot = initial_catalog(catalog);
+            if ((*slot)->type == MV_UNEVAL) fail(p, "%s", (*slot)->str);
+            *var_slot(p, "root") = mv_str(radar_catalog_data_root());
+        } else {
+            lex(p, source);
+            run(p);
+            free_tokens(p);
         }
-        MValue **slot = var_slot(&p, p.outName);
-        if (!*slot) fail(&p, "the function does not set its output '%s'", p.outName);
+        for (int i = 0; i < nSets; i++) {
+            char origin[32];
+            snprintf(origin, sizeof origin, "--set %d", i + 1);
+            p->source = origin;
+            p->lineBase = 1;
+            p->depth = 0;
+            lex(p, sets[i]);
+            run(p);
+            free_tokens(p);
+            p->source = path;
+        }
+        MValue **slot = var_slot(p, p->outName);
+        if (!*slot) fail(p, "the configuration has no output '%s'", p->outName);
+        if (catalog) {
+            const RadarCatalogMode *mode = NULL;
+            if ((*slot)->type == MV_UNEVAL) fail(p, "%s", (*slot)->str);
+            const char *problem = selection_error(catalog, *slot, &mode);
+            if (problem) fail(p, "%s", problem);
+            if ((*slot)->appliedMode != mode->number)
+                fail(p, "after changing cfg.modes.active, apply the mode with cfg = apply_radar_mode(cfg)");
+        }
         result = *slot;
         *slot = NULL;
     }
-    free_tokens(&p);
-    free(text);
-    for (int i = 0; i < p.nVars; i++) {
-        free(p.varNames[i]);
-        mvalue_free(p.vars[i]);
+    free_tokens(p);
+    for (int i = 0; i < p->nVars; i++) {
+        free(p->varNames[i]);
+        mvalue_free(p->vars[i]);
     }
-    free(p.varNames);
-    free(p.vars);
+    free(p->varNames);
+    free(p->vars);
+    free(p);
+    return result;
+}
+
+MValue *radar_catalog_eval_from(const RadarCatalog *catalog, const char *const *sets, int nSets,
+                                char *err, size_t errLen)
+{
+    if (!catalog) {
+        if (err && errLen) snprintf(err, errLen, "missing compiled configuration catalog");
+        return NULL;
+    }
+    return evaluate(catalog, "radar_config.h", NULL, sets, nSets, err, errLen);
+}
+
+MValue *radar_catalog_eval(const char *const *sets, int nSets, char *err, size_t errLen)
+{
+    return radar_catalog_eval_from(radar_catalog(), sets, nSets, err, errLen);
+}
+
+MValue *mfile_eval(const char *path, const char *const *extra, int nExtra, char *err, size_t errLen)
+{
+    char *source = read_text(path, err, errLen);
+    if (!source) return NULL;
+    path_clear();
+    g_callDepth = 0;
+    MValue *result = evaluate(NULL, path, source, extra, nExtra, err, errLen);
+    free(source);
     path_clear();
     return result;
 }

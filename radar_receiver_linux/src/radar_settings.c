@@ -2,10 +2,7 @@
  * radar_settings.c - the settings of the radar modes that the PPI can change (tab Controls,
  * Radar Settings) and the receiver configuration of a mode with such settings.
  *
- * radar_config.m is evaluated as by radar_export_config (mfile.c): once for the common settings
- * (cfg.board, cfg.fcMin_Hz / fcMax_Hz, cfg.modes) and once per mode of cfg.modes.available
- * ("cfg.modes.active = k; cfg = apply_radar_mode(cfg);"). A new mode / phase code / stagger pair /
- * rotation speed / carrier regenerates the parameter records in memory. */
+ * The compiled configuration supplies common board settings and profiles keyed by mode number. */
 #include <math.h>
 #include <stdio.h>
 #include <string.h>
@@ -59,11 +56,11 @@ static MValue *eval(const BoardInfo *bi, const char *const *extra, int nExtra, c
     int n = 0;
     for (int i = 0; i < bi->nSets && n < 24; i++) sets[n++] = bi->sets[i];
     for (int i = 0; i < nExtra && n < 32; i++) sets[n++] = extra[i];
-    char e[1024];
-    MValue *cfg = mfile_eval(bi->mPath, sets, n, e, sizeof e);
-    if (!cfg) { snprintf(err, errLen, "%s", e); return NULL; }
+    MValue *cfg = radar_catalog_eval_from(bi->catalog, sets, n, err, errLen);
+    if (!cfg) return NULL;
     if (cfg->type != MV_STRUCT) {
-        snprintf(err, errLen, "%s: %s", bi->mPath, cfg->type == MV_UNEVAL && cfg->str ? cfg->str : "does not return a struct");
+        snprintf(err, errLen, "embedded radar configuration: %s",
+                 cfg->type == MV_UNEVAL && cfg->str ? cfg->str : "expected a structure");
         mvalue_free(cfg);
         return NULL;
     }
@@ -135,19 +132,27 @@ static void mode_info(const MValue *cfg, int mode, ModeInfo *m)
     if (list_of(cfg, "board.gain", buf, 4) == 4) for (int k = 0; k < 4; k++) m->defaults.gain[k] = (int)buf[k];
 }
 
-int board_info_load(const char *mPath, const char *const *sets, int nSets, BoardInfo *bi, char *err, size_t errLen)
+int board_info_load(const RadarCatalog *catalog, const char *const *sets, int nSets, BoardInfo *bi, char *err, size_t errLen)
 {
     memset(bi, 0, sizeof *bi);
-    snprintf(bi->mPath, sizeof bi->mPath, "%s", mPath);
-    if (nSets > 16) nSets = 16;
-    for (int i = 0; i < nSets; i++) snprintf(bi->sets[i], sizeof bi->sets[i], "%s", sets[i]);
+    bi->catalog = catalog;
+    if (nSets < 0 || nSets > 16) {
+        snprintf(err, errLen, "board settings accept at most 16 overrides");
+        return -1;
+    }
+    for (int i = 0; i < nSets; i++) {
+        if (snprintf(bi->sets[i], sizeof bi->sets[i], "%s", sets[i]) >= (int)sizeof bi->sets[i]) {
+            snprintf(err, errLen, "configuration override %d is too long", i + 1);
+            return -1;
+        }
+    }
     bi->nSets = nSets;
     MValue *cfg = eval(bi, NULL, 0, err, errLen);
     if (!cfg) return -1;
     double av[8];
     int nAv = list_of(cfg, "modes.available", av, 8);
+    /* radar_catalog_eval checks the active ID and the entire set of available IDs. */
     bi->activeMode = (int)num_or(cfg, "modes.active", 0);
-    if (nAv == 0) { av[0] = bi->activeMode; nAv = 1; }
     bi->fcMin_MHz = (int)lround(num_or(cfg, "fcMin_Hz", 150e6) / 1e6);
     bi->fcMax_MHz = (int)lround(num_or(cfg, "fcMax_Hz", 200e6) / 1e6);
     bi->nOperationModes = (int)num_or(cfg, "board.nOperationModes", 1);
@@ -159,8 +164,14 @@ int board_info_load(const char *mPath, const char *const *sets, int nSets, Board
     bi->replyPort = (int)num_or(cfg, "board.replyPort", 5100);
     bi->timeout_s = num_or(cfg, "board.timeout_s", 0.5);
     bi->retries = (int)num_or(cfg, "board.retries", 1);
+    ModeInfo active;
+    mode_info(cfg, bi->activeMode, &active);
     mvalue_free(cfg);
     for (int k = 0; k < nAv; k++) {
+        if ((int)av[k] == bi->activeMode) {
+            bi->modes[bi->nModes++] = active;
+            continue;
+        }
         char stmt[128];
         snprintf(stmt, sizeof stmt, "cfg.modes.active = %d; cfg = apply_radar_mode(cfg);", (int)av[k]);
         const char *extra[1] = { stmt };
@@ -215,12 +226,14 @@ int board_config_statements(const BoardInfo *bi, int mode, const ModeSettings *s
     const ModeInfo *m = board_mode_info(bi, mode);
     if (!m || max < 8) return 0;
     int n = 0;
-    snprintf(st[n++], 160, "cfg.modes.active = %d; cfg = apply_radar_mode(cfg);", mode);
+    /* Base overrides already resolved the startup mode, including its custom options. */
+    if (mode != bi->activeMode)
+        snprintf(st[n++], 160, "cfg.modes.active = %d; cfg = apply_radar_mode(cfg);", mode);
     for (int i = 0; i < N_PULSES; i++)
         if (m->phaseCode[i] && s->code > 0) snprintf(st[n++], 160, "cfg.wave.%s.codeIndex = %d;", g_pulseName[i], s->code);
     if (m->staggered && s->stagger > 0) snprintf(st[n++], 160, "cfg.prf.staggerSet = %d;", s->stagger);
     snprintf(st[n++], 160, "cfg.ant.rpm = %.17g;", s->rpm);
-    /* a carrier of the mode file that is not a whole MHz stays as it is unless it was changed */
+    /* a carrier in the compiled profile that is not a whole MHz stays as it is unless it was changed */
     const int f[2] = { s->f1_MHz, s->f2_MHz }, f0[2] = { m->defaults.f1_MHz, m->defaults.f2_MHz };
     for (int i = 0; i < N_PULSES; i++)
         if (m->enable[i] && f[i] > 0 && f[i] != f0[i]) snprintf(st[n++], 160, "cfg.wave.%s.fc_Hz = %de6;", g_pulseName[i], f[i]);
@@ -231,6 +244,14 @@ int board_build_config(const BoardInfo *bi, int mode, const ModeSettings *s, Rad
 {
     const ModeInfo *m = board_mode_info(bi, mode);
     if (!m) { snprintf(err, errLen, "radar mode %d is not available", mode); return -1; }
+    /* The catalog already contains the derived records for the default settings. */
+    const ModeSettings *defaults = &m->defaults;
+    if (bi->nSets == 0 && s->code == defaults->code && s->stagger == defaults->stagger &&
+        s->rpm == defaults->rpm && s->f1_MHz == defaults->f1_MHz && s->f2_MHz == defaults->f2_MHz) {
+        int result = radar_config_load_mode(bi->catalog, mode, cfg, err, errLen);
+        if (result != RADAR_CONFIG_REBUILD) return result;
+    }
+
     char st[8][160];
     const char *extra[8];
     const int n = board_config_statements(bi, mode, s, st, 8);
@@ -240,7 +261,7 @@ int board_build_config(const BoardInfo *bi, int mode, const ModeSettings *s, Rad
     int nSets = 0;
     for (int i = 0; i < bi->nSets; i++) sets[nSets++] = bi->sets[i];
     for (int i = 0; i < n; i++) sets[nSets++] = extra[i];
-    return radar_export_run(bi->mPath, sets, nSets, cfg, err, errLen);
+    return radar_export_run(bi->catalog, sets, nSets, cfg, err, errLen);
 }
 
 void board_settings_of_config(const BoardInfo *bi, const RadarConfig *cfg, ModeSettings *s)

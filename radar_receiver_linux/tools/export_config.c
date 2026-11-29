@@ -1,18 +1,11 @@
 /*
- * export_config.c - radar_export_config: writes the receiver configuration
- * (config/radar_config.h) from the MATLAB configuration file radar_config.m,
- * without MATLAB. The same file as export_receiver_config.m writes:
+ * radar_export_config writes a complete native catalog header, or an explicit
+ * version-2 .bin image of the active receiver parameters. The catalog compiled
+ * into this program is the default source. A legacy configuration function may
+ * be selected explicitly for binary compatibility export using --config-m.
  *
- *   radar_export_config [--config-m FILE] [--out FILE] [--set STATEMENT]... [--quiet]
- *     --config-m FILE   the configuration function (default ../radar_config.m of this project)
- *     --out FILE        C header (default config/radar_config.h), or a legacy .bin file
- *     --set STATEMENT   a MATLAB assignment run after the file, e.g. --set "cfg.prf.mode = 'staggered';"
- *                       (repeatable; like changing cfg in MATLAB before export_receiver_config(cfg))
- *     --quiet           print only errors
- *
- * radar_config.m is evaluated by a small interpreter of MATLAB assignments
- * (mfile.c); the input files it names (antenna pattern, DDC filters, DBF
- * matrix, stagger PRIs, phase codes, FIR clutter filter) are read with
+ * The tables used by the input parameters (antenna pattern, DDC filters, DBF
+ * matrix, stagger PRIs, phase codes and FIR filter) are read using
  * mat_file.c. Then everything export_receiver_config.m writes is derived as
  * in setup_radar.m: 3 dB azimuth beamwidth, DDC rate and record timing,
  * receive intervals, pulse compression filters (Taylor-windowed LFM, phase
@@ -36,6 +29,12 @@
 
 #include "mat_file.h"
 #include "mfile.h"
+#include "../src/config_records.h"
+#ifdef RADAR_EXPORT_LIBRARY
+#include "../src/radar_rx.h"
+#else
+#include "catalog_write.h"
+#endif
 
 #include <math.h>
 #include <setjmp.h>
@@ -241,87 +240,26 @@ static void write_binary(FILE *f)
     }
 }
 
-static int is_scalar(const Rec *r)
+/* The destination is replaced only after a complete write. */
+static int write_file(const char *path, const ExportedMode *modes, size_t count, char *err, size_t errLen)
 {
-    return !r->cplx && r->rows == 1 && r->cols == 1;
-}
-
-static void write_number(FILE *f, double value)
-{
-    if (isnan(value)) fputs("NAN", f);
-    else if (isinf(value)) fputs(signbit(value) ? "-INFINITY" : "INFINITY", f);
-    else if (value == 0 && signbit(value)) fputs("-0.0", f);
-    else fprintf(f, "%.17g", value);
-}
-
-static void write_header(FILE *f)
-{
-    fputs("/* Generated receiver parameters. Arrays are column-major. Complex values are consecutive real/imaginary pairs. */\n"
-          "#ifndef RADAR_CONFIG_H\n#define RADAR_CONFIG_H\n\n#include <math.h>\n\ntypedef struct {\n", f);
-    for (int i = 0; i < g_nRec; i++) {
-        const Rec *r = &g_rec[i];
-        if (is_scalar(r)) {
-            fprintf(f, "    double %s;\n", r->name);
-        } else {
-            const size_t n = (size_t)r->rows * r->cols * (r->cplx ? 2 : 1);
-            fprintf(f, "    double %s[%zu];\n", r->name, n ? n : 1);
-        }
-    }
-    fputs("} RadarConfigParameters;\n\nstatic const RadarConfigParameters cfg = {\n", f);
-    for (int i = 0; i < g_nRec; i++) {
-        const Rec *r = &g_rec[i];
-        fprintf(f, "    .%s = ", r->name);
-        if (is_scalar(r)) {
-            write_number(f, r->re[0]);
-        } else {
-            const size_t n = (size_t)r->rows * r->cols;
-            fputc('{', f);
-            if (!n) fputs("0.0", f);
-            for (size_t k = 0; k < n; k++) {
-                if (k) fputc(',', f);
-                fputs(k % (r->cplx ? 2 : 4) == 0 ? "\n        " : " ", f);
-                write_number(f, r->re[k]);
-                if (r->cplx) {
-                    fputs(", ", f);
-                    write_number(f, r->im[k]);
-                }
-            }
-            if (n) fputs("\n    ", f);
-            fputc('}', f);
-        }
-        fputs(",\n", f);
-    }
-    fputs("};\n\n/* S(name) and A(name, isComplex, rows, cols) describe the fields above. */\n"
-          "#define RADAR_CONFIG_RECORDS(S,A)", f);
-    for (int i = 0; i < g_nRec; i++) {
-        const Rec *r = &g_rec[i];
-        fputs(" \\\n    ", f);
-        if (is_scalar(r)) fprintf(f, "S(%s)", r->name);
-        else fprintf(f, "A(%s,%d,%d,%d)", r->name, r->cplx, r->rows, r->cols);
-    }
-    fputs("\n\n#endif /* RADAR_CONFIG_H */\n", f);
-}
-
-static int write_file(const char *path)
-{
-    const char *suffix = strrchr(path, '.');
-    const int binary = suffix && same_text(suffix, ".bin");
 #ifdef _WIN32
     FILE *f = fopen(path, "wb");
     if (!f) return -1;
 #else
-    /* A failed export must leave the previous buildable header in place. */
     const size_t size = strlen(path) + sizeof ".XXXXXX";
-    char *temp = xcalloc(size, 1);
+    char *temp = malloc(size);
+    if (!temp) return -1;
     snprintf(temp, size, "%s.XXXXXX", path);
     int fd = mkstemp(temp);
     if (fd < 0) { free(temp); return -1; }
     FILE *f = fdopen(fd, "wb");
     if (!f) { close(fd); remove(temp); free(temp); return -1; }
 #endif
-    if (binary) write_binary(f);
-    else write_header(f);
-    int failed = ferror(f);
+    int failed = 0;
+    if (modes) failed = radar_write_catalog(f, g_cfg, modes, count, err, errLen) != 0;
+    else write_binary(f);
+    if (ferror(f)) failed = 1;
     if (fclose(f) != 0) failed = 1;
 #ifndef _WIN32
     if (!failed && rename(temp, path) != 0) failed = 1;
@@ -636,7 +574,7 @@ static void cfar_quadrature(double L)
 }
 
 /* cfar_pfa.m */
-static double cfar_pfa(double alpha, const Detector *c)
+static double export_pfa(double alpha, const Detector *c)
 {
     const double L = c->L;
     if (c->type == 0) {
@@ -656,7 +594,7 @@ typedef struct { const Detector *c; double logPfa; } AlphaCtx;
 static double alpha_f(double a, const void *ctx)
 {
     const AlphaCtx *x = ctx;
-    return log(cfar_pfa(a, x->c)) - x->logPfa;
+    return log(export_pfa(a, x->c)) - x->logPfa;
 }
 
 /* cfar_alpha.m */
@@ -2224,7 +2162,7 @@ static void export_config(void)
     const double alphaMin = cfar_alpha(maxPfa, &det);
     if (alpha < alphaMin * (1 - 1e-9))
         fail("CFAR threshold %.2f dB (Pfa %.2e) is below the lowest threshold %.2f dB of cfg.cfar.maxPfa = %.1e.",
-             10 * log10(alpha), cfar_pfa(alpha, &det), 10 * log10(alphaMin), maxPfa);
+             10 * log10(alpha), export_pfa(alpha, &det), 10 * log10(alphaMin), maxPfa);
     double noiseScale = 1;                               /* mean of the statistic for noise of mean 1 */
     if (cfarType != 0) {
         noiseScale = 0;
@@ -2607,7 +2545,7 @@ static void export_config(void)
                "pulses, FFT %d x %d row(s); clutter filter %s (%d taps); CFAR %s %s, alpha %.2f dB (Pfa %.1e, %.2f looks)\n",
                nCh, nBeams, nDdc, fsOut / 1e6, ws->nRange, wl->nRange, cpiLength, nfft, nRows,
                mtiFir ? "FIR" : "canceller", nTaps, cfarType == 0 ? "CA" : cfarType == 1 ? "GO" : cfarType == 2 ? "SO" : cfarType == 3 ? "OS" : "CE",
-               method, 10 * log10(alpha), cfar_pfa(alpha, &det), nLooks);
+               method, 10 * log10(alpha), export_pfa(alpha, &det), nLooks);
         printf("Radar mode %d%s%s: short %s, long %s; %g rpm (of %d available)\n", radarMode, has("modes.name") ? " " : "",
                has("modes.name") ? str("modes.name") : "",
                !ws->enable ? "off" : ws->phaseCode ? (ws->mismatch ? "phase code (mismatch)" : "phase code") : "LFM",
@@ -2637,154 +2575,204 @@ static void export_config(void)
     }
 }
 
-#ifndef RADAR_EXPORT_LIBRARY
-/* The export and the file (errors of export_config() come back here). */
-static int run_export(const char *outPath)
+/* All decoded records own their payloads independently of the exporter scratch
+ * arrays. The CLI can retain multiple profiles while producing one catalog. */
+static void free_packed(RadarConfigRecord *records, size_t count)
 {
-    if (setjmp(g_jb) != 0) {
-        fprintf(stderr, "radar_export_config: %s\n", g_err);
-        return 1;
-    }
-    export_config();
-    if (write_file(outPath) != 0) {
-        fprintf(stderr, "radar_export_config: cannot write %s\n", outPath);
-        return 1;
-    }
-    if (!g_quiet) printf("Receiver configuration (%d records, %s PRF) written to %s\n", g_nRec, str("prf.mode"), outPath);
-    return 0;
-}
-
-#endif
-#ifdef RADAR_EXPORT_LIBRARY
-#include "config_records.h"
-
-/* Real records already have the decoder's layout. Interleave the complex
- * records for the duration of decoding; the resulting config owns its arrays. */
-static int decode_export(struct RadarConfig *out, char *err, size_t errLen)
-{
-    RadarConfigRecord *records = calloc((size_t)g_nRec, sizeof *records);
-    if (!records) {
-        snprintf(err, errLen, "out of memory");
-        return -1;
-    }
-    int i;
-    for (i = 0; i < g_nRec; i++) {
-        const Rec *source = &g_rec[i];
-        RadarConfigRecord *dest = &records[i];
-        strcpy(dest->name, source->name);
-        dest->rows = (uint32_t)source->rows;
-        dest->cols = (uint32_t)source->cols;
-        dest->isComplex = (uint32_t)source->cplx;
-        if (!source->cplx) {
-            dest->data = source->re;
-            continue;
-        }
-        const size_t n = (size_t)source->rows * source->cols;
-        double *data = calloc(n ? n : 1, 2 * sizeof *data);
-        if (!data) break;
-        for (size_t k = 0; k < n; k++) {
-            data[2 * k] = source->re[k];
-            data[2 * k + 1] = source->im[k];
-        }
-        dest->data = data;
-    }
-    int result = -1;
-    if (i == g_nRec) result = radar_config_from_records(records, g_nRec, out, err, errLen);
-    else snprintf(err, errLen, "out of memory");
-    for (int j = 0; j < i; j++)
-        if (records[j].isComplex) free((void *)records[j].data);
+    for (size_t i = 0; i < count; i++) free((void *)records[i].data);
     free(records);
-    return result;
 }
 
-/* The board worker calls the exporter serially. A mode change evaluates its
- * settings and prepares a new receiver configuration entirely in memory. */
-int radar_export_run(const char *mPath, const char *const *sets, int nSets, struct RadarConfig *out,
-                     char *err, size_t errLen)
+static void clear_export(void)
 {
-    char e[1024];
-    g_quiet = 1;
-    MValue *cfg = mfile_eval(mPath, sets, nSets, e, sizeof e);
-    if (!cfg) {
-        snprintf(err, errLen, "%s", e);
-        return -1;
-    }
-    if (cfg->type != MV_STRUCT) {
-        snprintf(err, errLen, "%s: %s", mPath, cfg->type == MV_UNEVAL ? cfg->str : "does not return a struct");
-        mvalue_free(cfg);
-        return -1;
-    }
-    g_cfg = cfg;
-    int r = 0;
-    if (setjmp(g_jb) != 0) {
-        snprintf(err, errLen, "%s", g_err);
-        r = -1;
-    } else {
-        export_config();
-        r = decode_export(out, err, errLen);
-    }
     for (int i = 0; i < g_nRec; i++) { free(g_rec[i].re); free(g_rec[i].im); }
     free(g_rec);
     g_rec = NULL;
-    g_nRec = g_capRec = 0;
     g_cfg = NULL;
-    mvalue_free(cfg);
-    return r;
+    g_nRec = g_capRec = 0;
+}
+
+static int derive(const MValue *settings, char *err, size_t errLen)
+{
+    g_cfg = settings;
+    if (setjmp(g_jb) != 0) {
+        snprintf(err, errLen, "%s", g_err);
+        clear_export();
+        return -1;
+    }
+    export_config();
+    return 0;
+}
+
+static RadarConfigRecord *pack_records(char *err, size_t errLen)
+{
+    RadarConfigRecord *records = calloc((size_t)g_nRec, sizeof *records);
+    if (records) {
+        int i;
+        for (i = 0; i < g_nRec; i++) {
+            Rec *s = &g_rec[i];
+            RadarConfigRecord *r = &records[i];
+            strcpy(r->name, s->name);
+            r->rows = (uint32_t)s->rows;
+            r->cols = (uint32_t)s->cols;
+            r->isComplex = (uint32_t)s->cplx;
+            if (!s->cplx) {
+                r->data = s->re;
+                s->re = NULL;
+            } else {
+                const size_t n = (size_t)s->rows * s->cols;
+                double *iq = calloc(n ? n : 1, 2 * sizeof *iq);
+                if (!iq) break;
+                for (size_t j = 0; j < n; j++) {
+                    iq[2*j] = s->re[j];
+                    iq[2*j+1] = s->im[j];
+                }
+                r->data = iq;
+            }
+        }
+        if (i == g_nRec) return records;
+        free_packed(records, (size_t)i);
+    }
+    snprintf(err, errLen, "out of memory preparing receiver records");
+    return NULL;
+}
+
+#ifdef RADAR_EXPORT_LIBRARY
+/* The board controller serializes reconfiguration requests. */
+int radar_export_run(const RadarCatalog *catalog, const char *const *sets, int nSets, struct RadarConfig *out, char *err, size_t errLen)
+{
+    g_quiet = 1;
+    MValue *settings = radar_catalog_eval_from(catalog, sets, nSets, err, errLen);
+    if (!settings) return -1;
+    int rc = derive(settings, err, errLen);
+    if (!rc) {
+        RadarConfigRecord *records = pack_records(err, errLen);
+        rc = records ? radar_config_from_records(catalog, records, g_nRec, out, err, errLen) : -1;
+        if (records) free_packed(records, (size_t)g_nRec);
+        if (!rc) {
+            const MValue *name = mvalue_get(settings, "modes.name");
+            snprintf(out->radarModeName, sizeof out->radarModeName, "%s", name && name->type == MV_STR ? name->str : "");
+        }
+        clear_export();
+    }
+    mvalue_free(settings);
+    return rc;
 }
 #else
+static MValue *read_settings(const char *legacy, const char *const *sets, int count, char *err, size_t errLen)
+{
+    MValue *settings = legacy ? mfile_eval(legacy, sets, count, err, errLen)
+                              : radar_catalog_eval(sets, count, err, errLen);
+    if (settings && settings->type != MV_STRUCT) {
+        snprintf(err, errLen, "%s", settings->type == MV_UNEVAL ? settings->str : "expected a configuration structure");
+        mvalue_free(settings);
+        return NULL;
+    }
+    return settings;
+}
+
+static int export_catalog(const char *path, const char **sets, int count,
+                          MValue *active, char *err, size_t errLen)
+{
+    ExportedMode modes[8] = {{0}};
+    const MValue *ids = mvalue_get(active, "modes.available");
+    const MValue *id = mvalue_get(active, "modes.active");
+    int rc = -1, found = 0;
+    const int n = ids && ids->type == MV_NUM ? ids->rows * ids->cols : 0;
+    if (n < 1 || n > 8 || !id || id->type != MV_NUM || id->rows * id->cols != 1) {
+        snprintf(err, errLen, "invalid available modes or active mode");
+        return -1;
+    }
+    unsigned seen = 0;
+    for (int i = 0; i < n; i++) {
+        const double number = ids->re[i];
+        if (!(number >= 0 && number <= 7 && number == floor(number)) || (seen & (1u << (int)number))) {
+            snprintf(err, errLen, "expected distinct available mode numbers between 0 and 7");
+            goto cleanup;
+        }
+        modes[i].number = (int)number;
+        seen |= 1u << modes[i].number;
+        if (number == id->re[0]) {
+            modes[i].settings = active;
+            found = 1;
+        } else {
+            char select[96];
+            snprintf(select, sizeof select, "cfg.modes.active = %d; cfg = apply_radar_mode(cfg);", modes[i].number);
+            sets[count] = select;
+            modes[i].settings = radar_catalog_eval(sets, count + 1, err, errLen);
+            sets[count] = NULL;
+            if (!modes[i].settings) goto cleanup;
+        }
+        if (derive(modes[i].settings, err, errLen) != 0) goto cleanup;
+        modes[i].recordCount = (size_t)g_nRec;
+        modes[i].records = pack_records(err, errLen);
+        clear_export();
+        if (!modes[i].records) goto cleanup;
+    }
+    if (!found) {
+        snprintf(err, errLen, "active mode is absent from cfg.modes.available");
+        goto cleanup;
+    }
+    g_cfg = active;
+    rc = write_file(path, modes, (size_t)n, err, errLen);
+    g_cfg = NULL;
+cleanup:
+    for (int i = 0; i < n; i++) {
+        if (modes[i].settings && modes[i].settings != active) mvalue_free((MValue *)modes[i].settings);
+        if (modes[i].records) free_packed((RadarConfigRecord *)modes[i].records, modes[i].recordCount);
+    }
+    return rc;
+}
+
 static void usage(void)
 {
-    puts("usage: radar_export_config [--config-m FILE] [--out FILE] [--set STATEMENT]... [--quiet]\n"
-         "  Writes the receiver configuration (as export_receiver_config.m) from radar_config.m.\n"
-         "  --config-m FILE   MATLAB configuration (default " RADAR_SOURCE_DIR "/../radar_config.m)\n"
-         "  --out FILE        C header (default " RADAR_SOURCE_DIR "/config/radar_config.h); .bin writes the legacy format\n"
-         "  --set STATEMENT   MATLAB assignment run after the file, e.g. --set \"cfg.prf.mode = 'staggered';\"\n"
+    puts("usage: radar_export_config [--out FILE] [--set STATEMENT]... [--quiet] [--config-m FILE]\n"
+         "  --out FILE        native multi-mode C header (default " RADAR_SOURCE_DIR "/config/radar_config.h); .bin writes the active profile\n"
+         "  --set STATEMENT   optional parameter overrides, applied in order\n"
+         "  --config-m FILE   explicitly import legacy receiver parameters for a .bin output\n"
          "  --quiet           print only errors");
 }
 
 int main(int argc, char **argv)
 {
-    const char *mPath = RADAR_SOURCE_DIR "/../radar_config.m";
-    const char *outPath = RADAR_SOURCE_DIR "/config/radar_config.h";
-    const char **sets = calloc((size_t)argc + 1, sizeof(char *));
-    int nSets = 0;
+    const char *legacy = NULL;
+    const char *path = RADAR_SOURCE_DIR "/config/radar_config.h";
+    const char **sets = calloc((size_t)argc + 1, sizeof *sets);
+    if (!sets) return 1;
+    int count = 0;
     for (int i = 1; i < argc; i++) {
-        const char *a = argv[i], *v = i + 1 < argc ? argv[i + 1] : NULL;
-        if (!strcmp(a, "--config-m") && v) { mPath = v; i++; }
-        else if (!strcmp(a, "--out") && v) { outPath = v; i++; }
-        else if (!strcmp(a, "--set") && v) { sets[nSets++] = v; i++; }
+        const char *a = argv[i], *v = i+1 < argc ? argv[i+1] : NULL;
+        if (!strcmp(a, "--config-m") && v) { legacy = v; i++; }
+        else if (!strcmp(a, "--out") && v) { path = v; i++; }
+        else if (!strcmp(a, "--set") && v) { sets[count++] = v; i++; }
         else if (!strcmp(a, "--quiet")) g_quiet = 1;
         else if (!strcmp(a, "--help") || !strcmp(a, "-h")) { usage(); free(sets); return 0; }
         else { fprintf(stderr, "unknown option %s\n", a); usage(); free(sets); return 2; }
     }
-    char err[1024];
-    MValue *cfg = mfile_eval(mPath, sets, nSets, err, sizeof err);
+    const char *ext = strrchr(path, '.');
+    const int binary = ext && same_text(ext, ".bin");
+    if (legacy && !binary) {
+        fputs("--config-m supports legacy .bin output. To migrate a complete MATLAB configuration to a native header, run export_receiver_config in MATLAB or Octave.\n", stderr);
+        free(sets);
+        return 2;
+    }
+    char err[1024] = "";
+    MValue *active = read_settings(legacy, sets, count, err, sizeof err);
+    int rc = -1;
+    if (active) {
+        if (binary) {
+            if (derive(active, err, sizeof err) == 0) {
+                rc = write_file(path, NULL, 0, err, sizeof err);
+                clear_export();
+            }
+        } else {
+            rc = export_catalog(path, sets, count, active, err, sizeof err);
+        }
+        mvalue_free(active);
+    }
+    if (rc) fprintf(stderr, "radar_export_config: %s (%s)\n", *err ? err : "cannot write configuration", path);
+    else if (!g_quiet) printf("Receiver configuration written to %s\n", path);
     free(sets);
-    if (!cfg) {
-        fprintf(stderr, "radar_export_config: %s\n", err);
-        return 1;
-    }
-    if (cfg->type != MV_STRUCT) {
-        if (cfg->type == MV_UNEVAL)                      /* e.g. a mode file that could not be evaluated */
-            fprintf(stderr, "radar_export_config: cfg of %s: %s\n", mPath, cfg->str);
-        else
-            fprintf(stderr, "radar_export_config: %s does not return a struct\n", mPath);
-        mvalue_free(cfg);
-        return 1;
-    }
-    g_cfg = cfg;
-    if (!g_quiet) {
-        printf("Reading %s\n", mPath);
-        fflush(stdout);
-    }
-    const int r = run_export(outPath);
-    if (r != 0) {
-        mvalue_free(cfg);
-        return 1;
-    }
-    for (int i = 0; i < g_nRec; i++) { free(g_rec[i].re); free(g_rec[i].im); }
-    free(g_rec);
-    mvalue_free(cfg);
-    return 0;
+    return rc ? 1 : 0;
 }
 #endif /* RADAR_EXPORT_LIBRARY */

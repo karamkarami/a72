@@ -1,18 +1,19 @@
 /*
  * radar_rx.h - public types and functions of the radar receiver.
  *
- * The receiver gets the signed 16-bit DDC output of every PRI over UDP (sent by
- * the MATLAB simulator, see ../README.md for the packet format) and copies
+ * The receiver gets the signed 16-bit DDC output of every PRI over UDP (see
+ * ../README.md for the packet format) and copies
  * the selected channels and sub-pulses into DBF input memory. The extractor
  * and tracker receive empty measurement lists. The Qt PPI, board controls
  * and serial output interfaces are retained.
  *
- * All quantities that MATLAB derives (DBF matrix, matched filters, axes, CPI
- * length, CFAR factor, ...) remain available in the configuration file
- * written by export_receiver_config.m.
+ * The compiled configuration catalog includes shared settings, board options and
+ * the receiver parameters of each available mode.
  */
 #ifndef RADAR_RX_H
 #define RADAR_RX_H
+
+#include "../config/catalog_types.h"
 
 #include <signal.h>
 #include <stddef.h>
@@ -187,8 +188,12 @@ typedef struct RadarConfig {
     double  minExtent_deg;  /* azimuth extent of a plot (minHits = this / azimuth step per update) */
     double  meanPri_s;      /* mean PRI                                               */
 
-    /* radar mode (information; optional in the file): cfg.modes.active (0 ... 7) */
+    /* This receiver's config holds its current selection and borrows the catalog of shared
+     * settings and all compiled mode profiles. catalog->activeMode/activeName are the
+     * startup defaults. radarMode/radarModeName identify the mode currently in use. */
+    const RadarCatalog *catalog;
     int     radarMode;
+    char    radarModeName[64]; /* name from the compiled catalog, empty in legacy binary configurations */
     /* (information; optional) DDC record set by hand (cfg.rx.manualDdc) and the time of its first
      * sample, code / mismatch pair of each sub-pulse (0: no phase code), (T, w) pair of the
      * staggered PRF (0: not staggered) */
@@ -261,9 +266,14 @@ typedef struct RadarConfig {
     int     mfMethod;
 } RadarConfig;
 
-/* Loads the compiled configuration, or an explicit legacy RADRXCFG version 2
- * binary. Both initialise an independently owned configuration and return 0 on success. */
+/* The prepared records predate an edit to the header settings. */
+enum { RADAR_CONFIG_REBUILD = -2 };
+
+/* Load the catalog startup mode, a mode by ID, or a legacy RADRXCFG binary.
+ * The receiver owns its decoded arrays. The source catalog must outlive the returned
+ * configuration and every instance using it. Return 0 on success. */
 int  radar_config_load_default(RadarConfig *cfg, char *err, size_t errLen);
+int  radar_config_load_mode(const RadarCatalog *catalog, int mode, RadarConfig *cfg, char *err, size_t errLen);
 int  radar_config_load(const char *path, RadarConfig *cfg, char *err, size_t errLen);
 void radar_config_free(RadarConfig *cfg);
 /* Scan-to-scan PRF: puts the slow-time settings of PRF k (0-based) into cfg. Returns 1 when
@@ -737,10 +747,11 @@ typedef struct {
     int    nRpm;
     double rpms[64];
     int    stcOptions[4], gainOptions[4];
-    ModeSettings defaults;             /* the settings of the mode file                         */
+    ModeSettings defaults;             /* the initial settings of this mode                         */
 } ModeInfo;
 
 typedef struct {
+    const RadarCatalog *catalog;       /* same immutable source as the receiver */
     int      nModes;
     ModeInfo modes[8];                 /* cfg.modes.available                                  */
     int      activeMode;               /* cfg.modes.active                                     */
@@ -750,22 +761,19 @@ typedef struct {
     int      port, replyPort;
     double   timeout_s;
     int      retries;
-    char     mPath[1024];              /* radar_config.m and the statements run after it        */
     int      nSets;
     char     sets[16][512];
 } BoardInfo;
 
-/* Reads cfg.board, cfg.fcMin_Hz / fcMax_Hz and the settings of every mode of cfg.modes.available
- * from mPath (radar_config.m, evaluated as by radar_export_config, with the statements sets[]).
+/* Reads board settings and every available mode from the compiled catalog, applying sets[] in memory.
  * Returns 0, or -1 with the message in err. */
-int  board_info_load(const char *mPath, const char *const *sets, int nSets, BoardInfo *bi, char *err, size_t errLen);
+int  board_info_load(const RadarCatalog *catalog, const char *const *sets, int nSets, BoardInfo *bi, char *err, size_t errLen);
 const ModeInfo *board_mode_info(const BoardInfo *bi, int mode);    /* NULL: not available */
 /* 1 when s is a valid setting of the mode (else 0 with the reason in err). */
 int  board_settings_valid(const BoardInfo *bi, int mode, const ModeSettings *s, char *err, size_t errLen);
-/* The receiver configuration of the mode with the settings s (radar_config.m with cfg.modes.active,
- * the code, stagger pair, rotation speed and carriers): 0, or -1 with the message in err. */
+/* Builds the catalog mode with its selected settings; zero on success. */
 int  board_build_config(const BoardInfo *bi, int mode, const ModeSettings *s, RadarConfig *cfg, char *err, size_t errLen);
-/* The MATLAB statements of these settings (after radar_config.m and bi->sets): at most max (8) in
+/* Additional assignments for applying the selected settings to a catalog entry: at most max (8) in
  * st[]; returns their number (0: the mode is not available). */
 int  board_config_statements(const BoardInfo *bi, int mode, const ModeSettings *s, char st[][160], int max);
 /* The settings of a loaded configuration (mode cfg->radarMode): code, stagger, rpm and carriers

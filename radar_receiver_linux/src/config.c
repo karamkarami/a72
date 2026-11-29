@@ -73,7 +73,7 @@ static double *get_doubles(RecordSet *rs, const char *name, int n, int *nOut)
     }
     double *v = malloc(sizeof(double) * (count > 0 ? count : 1));
     if (!v) { set_error(rs, "out of memory"); return NULL; }
-    memcpy(v, r->data, sizeof(double) * count);
+    if (count) memcpy(v, r->data, sizeof(double) * (size_t)count);
     if (nOut) *nOut = count;
     return v;
 }
@@ -178,14 +178,15 @@ int radar_config_load(const char *path, RadarConfig *cfg, char *err, size_t errL
     }
     int result = read_records(f, &rs);
     fclose(f);
-    if (result == 0) result = radar_config_from_records(rs.rec, rs.n, cfg, err, errLen);
+    if (result == 0) result = radar_config_from_records(radar_catalog(), rs.rec, rs.n, cfg, err, errLen);
     /* Only the legacy file reader allocates the table and its payloads. */
     for (int i = 0; i < rs.n; i++) free((void *)rs.rec[i].data);
     free((void *)rs.rec);
     return result;
 }
 
-int radar_config_from_records(const RadarConfigRecord *records, int count, RadarConfig *cfg,
+int radar_config_from_records(const RadarCatalog *catalog, const RadarConfigRecord *records, int count,
+                              RadarConfig *cfg,
                               char *err, size_t errLen)
 {
     RecordSet rs = { records, count, err, errLen, 0 };
@@ -679,6 +680,7 @@ int radar_config_from_records(const RadarConfigRecord *records, int count, Radar
         radar_config_free(cfg);
         return -1;
     }
+    cfg->catalog = catalog;
     return 0;
 }
 

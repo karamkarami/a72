@@ -111,14 +111,15 @@ end
 %% 3) C generator and real-time simulator
 gen = fullfile(build, ['radar_generate_ddc' exeSfx]);
 if exist(gen, 'file')
-    cfgM = fullfile(out, 'jam_cfg.m');  tgtCsv = fullfile(out, 'jam_targets.csv');
+    tgtCsv = fullfile(out, 'jam_targets.csv');
     c = cfg;  c.sim.sectors_deg = [59.8 60.2];  c.targets = c.targets(1);   % T1 is far from 60 deg
-    write_config_m(c, cfgM);  export_targets_csv(c.targets, tgtCsv);
+    export_targets_csv(c.targets, tgtCsv);
+    common = 'cfg.clutter.enable = false; cfg.rx.addLeakage = false; cfg.rx.stc.enable = false; cfg.jammer.az_deg = 60; cfg.jammer.el_deg = 2;';
     for jamOn = [false true]
         folder = fullfile(out, sprintf('gen_%d', jamOn));
         if exist(folder, 'dir'), rmdir(folder, 's'); end
-        [st, msg] = system(sprintf('"%s" --config-m "%s" --targets "%s" --out "%s" --no-raw --quiet --set "cfg.jammer.enable = %s;"', ...
-                                   gen, cfgM, tgtCsv, folder, ternary(jamOn, 'true', 'false')));
+        [st, msg] = system(sprintf('"%s" --set "%s cfg.sim.sectors_deg = %s; cfg.jammer.enable = %s;" --targets "%s" --out "%s" --no-raw --quiet', ...
+                                   gen, common, mat2str(c.sim.sectors_deg, 17), ternary(jamOn, 'true', 'false'), tgtCsv, folder));
         if st ~= 0, fprintf('%s', msg); end
         f = dir(fullfile(folder, 'ddc_*.mat'));
         x = [];
@@ -150,11 +151,8 @@ if exist(gen, 'file')
                                 '--idle-timeout 3 --quiet > "%s" 2>&1) &'], recv, binL, port, logDir, logName, ...
                                fullfile(out, 'receiver.log')));
                 pause(2);
-                % (the radar_config.m of the project: the real-time simulator sets the modes up itself)
-                sets = ['--set "cfg.clutter.enable = false;" --set "cfg.rx.addLeakage = false;" ' ...
-                        '--set "cfg.rx.stc.enable = false;" --set "cfg.jammer.az_deg = 60;" --set "cfg.jammer.el_deg = 2;" ' ...
-                        '--set "cfg.ant.az0_deg = 59.9;" --set "cfg.sim.sectors_deg = [];" ' ...
-                        sprintf('--set "cfg.jammer.enable = %s;"', ternary(jamOn, 'true', 'false'))];
+                sets = sprintf('--set "%s cfg.ant.az0_deg = 59.9; cfg.sim.sectors_deg = []; cfg.jammer.enable = %s;"', ...
+                               common, ternary(jamOn, 'true', 'false'));
                 system(sprintf('"%s" --targets "%s" --no-board --quiet --port %d --fidelity %s --max-pulses 6 --speed 0.05 %s > "%s" 2>&1', ...
                                live, tgtCsv, port, fid{1}, sets, fullfile(out, 'live.log')));
                 pause(5);                                       % (the receiver stops 3 s after the data)

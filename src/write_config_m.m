@@ -1,16 +1,8 @@
 function write_config_m(cfg, file)
 %WRITE_CONFIG_M  Write a configuration struct as a MATLAB file of assignments (cfg.a.b = value;).
-%   WRITE_CONFIG_M(cfg, file) writes every field of cfg (numbers, logicals,
-%   strings, cell arrays of them, nested structs) so that the C programs of
-%   the receiver project read it like radar_config.m: radar_export_config
-%   --config-m FILE and radar_generate_ddc --config-m FILE use a cfg changed
-%   in MATLAB (e.g. by a test or a script) without retyping the changes as
-%   --set statements. cfg.targets (a struct array) is not written: give the
-%   targets to radar_generate_ddc with --targets (export_targets_csv.m).
-%   Example:
-%     cfg = radar_config;  cfg.sim.sectors_deg = [20 45];
-%     write_config_m(cfg, 'my_cfg.m');  export_targets_csv(cfg.targets, 'my_targets.csv');
-%     % radar_generate_ddc --config-m my_cfg.m --targets my_targets.csv
+%   WRITE_CONFIG_M(cfg, file) saves numeric, logical, string and cell values
+%   and nested structs as assignments that can be run in MATLAB or Octave.
+%   Export the target struct array separately with export_targets_csv.
 fid = fopen(file, 'w');
 if fid < 0, error('write_config_m: cannot write %s', file); end
 c = onCleanup(@() fclose(fid));

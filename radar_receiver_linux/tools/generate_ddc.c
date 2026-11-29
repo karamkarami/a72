@@ -3,11 +3,10 @@
  * MATLAB, as generate_ddc_files.m does (a run configuration of the same name in
  * CLion).
  *
- *   radar_generate_ddc [--config-m FILE] [--set STATEMENT]... [--out FOLDER]
+ *   radar_generate_ddc [--set STATEMENT]... [--out FOLDER]
  *                      [--raw | --no-raw] [--threads N] [--targets FILE.csv]
  *                      [--max-pulses N] [--quiet]
- *     --config-m FILE  the configuration function (default ../radar_config.m of this project)
- *     --set STATEMENT  a MATLAB assignment run after the file (repeatable), e.g.
+ *     --set STATEMENT  a configuration assignment applied to the compiled cfg (repeatable), e.g.
  *                      --set "cfg.sim.sectors_deg = [20 45];" --set "cfg.ddc.outputRate_Hz = 4e6;"
  *     --out FOLDER     the DDC files (default cfg.io.ddcFolder)
  *     --raw, --no-raw  also write / do not write the raw ADC data (default cfg.io.saveRaw,
@@ -47,8 +46,7 @@
  * ADC samples (MATLAB sums the signal in single precision).
  *
  * Not supported (MATLAB only): cfg.adc.quantize = false (analog ADC values).
- * Input files: as radar_export_config (made for other configuration values:
- * rebuild them with make_input_files.m in MATLAB).
+ * Input data: cfg.files identifies the MAT files used by the selected configuration.
  */
 #if defined(_WIN32) && !defined(_CRT_SECURE_NO_WARNINGS)
 #  define _CRT_SECURE_NO_WARNINGS
@@ -76,10 +74,6 @@
 #else
 #  include <sys/stat.h>
 #  define MKDIR(p) mkdir(p, 0777)
-#endif
-
-#ifndef RADAR_SOURCE_DIR
-#  define RADAR_SOURCE_DIR "."
 #endif
 
 #define PI 3.14159265358979323846
@@ -199,8 +193,7 @@ static MatFile load_input(const char *key, const MadeFor *mf, int nMf)
     MatFile m;
     char err[256];
     if (mat_load(file, &m, err, sizeof err) != 0)
-        fail("cfg.files.%s: %s (create the default input files in MATLAB with make_input_files(cfg), or give your "
-             "own file)", key, err);
+        fail("cfg.files.%s: %s", key, err);
     const MatVar *made = mat_get(&m, "madeFor");
     if (made && nMf > 0) {
         int ok = made->mxClass == MAT_CLASS_STRUCT && made->nFields == nMf;
@@ -1843,6 +1836,39 @@ static double simulate_pri(const Radar *s, const Clutter *C, const Target *tg, i
     return s->nRx ? (double)clipped / ((double)s->nRx * nCh) : 0.0;
 }
 
+static void pattern_free(Pattern *p) { free(p->x); free(p->g_dB); }
+
+static void radar_free(Radar *s)
+{
+    free(s->cosNco); free(s->msinNco); free(s->stc); free(s->rxSample); free(s->pri); free(s->scanPri);
+    free(s->jamPow); free(s->jamBw); free(s->jamFc); free(s->jamAz); free(s->jamEl); free(s->jamLambda); free(s->fLOs);
+    if (s->jamFft.n) fft_free(&s->jamFft);
+    free(s->h1); free(s->h2);
+    for (int p = 0; p < 2; p++) {
+        free(s->loShift[p]);
+        free(s->w[p].codeRe); free(s->w[p].codeIm); free(s->w[p].misRe); free(s->w[p].misIm);
+    }
+    pattern_free(&s->az); pattern_free(&s->txEl); pattern_free(&s->elElem);
+    memset(s, 0, sizeof *s);
+}
+
+static void clutter_free(Clutter *C)
+{
+    free(C->az); free(C->range); free(C->delay); free(C->groupEl); free(C->rowStart); free(C->cellRow);
+    free(C->cellRange); free(C->cellGroup); free(C->rhoRe); free(C->rhoIm); free(C->fd); free(C->dcRe); free(C->dcIm);
+    for (int i = 0; i < 2; i++) { free(C->steer[i]); free(C->txRe[i]); free(C->txIm[i]); }
+    memset(C, 0, sizeof *C);
+}
+
+static void targets_free(Target *targets, int n)
+{
+    for (int i = 0; i < n; i++) {
+        free(targets[i].man);
+        free(targets[i].rcsScan);
+    }
+    free(targets);
+}
+
 #ifndef RADAR_LIVE_SIM
 /* ------------------------------------------------------------------------ */
 /* Files                                                                    */
@@ -2075,17 +2101,18 @@ static int run(const Options *opt)
                "%.3f%% (worst PRI)\n", nActive, tRun, 1e3 * tRun / (nActive ? nActive : 1), nThr, 100 * cm, 100 * cx);
     }
     free(clip); free(active); free(sched);
+    targets_free(tg, nTg);
+    if (C) clutter_free(C);
+    radar_free(&s);
     return 0;
 }
 
 static void usage(void)
 {
-    puts("usage: radar_generate_ddc [--config-m FILE] [--set STATEMENT]... [--out FOLDER] [--raw | --no-raw]\n"
+    puts("usage: radar_generate_ddc [--set STATEMENT]... [--out FOLDER] [--raw | --no-raw]\n"
          "                          [--threads N] [--targets FILE.csv] [--max-pulses N] [--quiet]\n"
-         "  Simulates every active PRI of radar_config.m up to the DDC output and writes ddc_<n>.mat\n"
-         "  (as generate_ddc_files.m).\n"
-         "  --config-m FILE   MATLAB configuration (default " RADAR_SOURCE_DIR "/../radar_config.m)\n"
-         "  --set STATEMENT   MATLAB assignment run after the file, e.g. --set \"cfg.sim.sectors_deg = [20 45];\"\n"
+         "  Uses config/radar_config.h to simulate active PRIs and write ddc_<n>.mat.\n"
+         "  --set STATEMENT   override a configuration value, e.g. --set \"cfg.sim.sectors_deg = [20 45];\"\n"
          "  --out FOLDER      the DDC files (default cfg.io.ddcFolder)\n"
          "  --raw, --no-raw   also / not the raw ADC data pulse_<n>.mat (default cfg.io.saveRaw, cfg.io.rawFolder)\n"
          "  --threads N       PRIs in parallel (default: all cores)\n"
@@ -2096,14 +2123,12 @@ static void usage(void)
 
 int main(int argc, char **argv)
 {
-    const char *mPath = RADAR_SOURCE_DIR "/../radar_config.m";
     const char **sets = calloc((size_t)argc + 1, sizeof(char *));
     Options opt = { NULL, NULL, -1, 0, 0 };
     int nSets = 0;
     for (int i = 1; i < argc; i++) {
         const char *a = argv[i], *v = i + 1 < argc ? argv[i + 1] : NULL;
-        if (!strcmp(a, "--config-m") && v) { mPath = v; i++; }
-        else if (!strcmp(a, "--set") && v) { sets[nSets++] = v; i++; }
+        if (!strcmp(a, "--set") && v) { sets[nSets++] = v; i++; }
         else if (!strcmp(a, "--out") && v) { opt.outDir = v; i++; }
         else if (!strcmp(a, "--targets") && v) { opt.targetsCsv = v; i++; }
         else if (!strcmp(a, "--threads") && v) { opt.nThreads = atoi(v); i++; }
@@ -2115,16 +2140,16 @@ int main(int argc, char **argv)
         else { fprintf(stderr, "unknown option %s\n", a); usage(); free(sets); return 2; }
     }
     char err[1024];
-    MValue *cfg = mfile_eval(mPath, sets, nSets, err, sizeof err);
+    MValue *cfg = radar_catalog_eval(sets, nSets, err, sizeof err);
     free(sets);
     if (!cfg) { fprintf(stderr, "radar_generate_ddc: %s\n", err); return 1; }
     if (cfg->type != MV_STRUCT) {
-        fprintf(stderr, "radar_generate_ddc: %s does not return a struct\n", mPath);
+        fprintf(stderr, "radar_generate_ddc: cfg must be a struct\n");
         mvalue_free(cfg);
         return 1;
     }
     g_cfg = cfg;
-    if (!g_quiet) printf("Reading %s\n", mPath);
+    if (!g_quiet) puts("Configuration: compiled config/radar_config.h");
     if (setjmp(g_jb) != 0) {                            /* the errors of fail() */
         fprintf(stderr, "radar_generate_ddc: %s\n", g_err);
         mvalue_free(cfg);

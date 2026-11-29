@@ -3281,8 +3281,7 @@ private:
         QGroupBox *box = new QGroupBox(QStringLiteral("Radar Settings"), page);
         QVBoxLayout *v = new QVBoxLayout(box);
         if (!g_board) {
-            QLabel *off = new QLabel(QStringLiteral("off: the settings of the modes (radar_config.m) could not be read, "
-                                                    "or the receiver runs with --no-board (see the console)"), box);
+            QLabel *off = new QLabel(QStringLiteral("Board control is off. See the console for details."), box);
             off->setObjectName(QStringLiteral("note"));
             off->setWordWrap(true);
             v->addWidget(off);
@@ -3407,7 +3406,7 @@ private:
         };
         QList<QPair<QString, double>> modes, codes, staggers, rpms, ops;
         for (int i = 0; i < bi->nModes; i++)
-            modes << qMakePair(QStringLiteral("%1  %2").arg(bi->modes[i].mode).arg(QString::fromLatin1(bi->modes[i].name)),
+            modes << qMakePair(QStringLiteral("%1  %2").arg(bi->modes[i].mode).arg(QString::fromUtf8(bi->modes[i].name)),
                                (double)bi->modes[i].mode);
         for (int i = 1; i <= bi->nOperationModes; i++) ops << qMakePair(QString::number(i), (double)i);
         const bool idle = !st.busy;

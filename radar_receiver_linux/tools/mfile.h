@@ -1,6 +1,6 @@
 /*
- * mfile.h - evaluates a MATLAB configuration function such as radar_config.m
- * without MATLAB (used by radar_export_config).
+ * Configuration value tree and inline override expressions. Native programs initialise the
+ * tree from a compiled catalog. mfile_eval is the optional source-file importer.
  *
  * The file is run as a script of assignments. Supported: the function line
  * (its output variable is the result, e.g. "function cfg = radar_config()"),
@@ -23,7 +23,7 @@
 #ifndef MFILE_H
 #define MFILE_H
 
-#include <stddef.h>
+#include "../config/catalog_types.h"
 
 enum { MV_NUM = 1, MV_STR, MV_CELL, MV_STRUCT, MV_UNEVAL };
 
@@ -33,6 +33,7 @@ typedef struct MValue {
     double *re;                  /* MV_NUM: values, column-major                     */
     char   *str;                 /* MV_STR: text; MV_UNEVAL: why it was not evaluated */
     struct MValue **cells;       /* MV_CELL: rows*cols values                        */
+    int     appliedMode;         /* last compiled mode applied to this struct; -1 for other values */
     int     nFields;             /* MV_STRUCT (1x1): fields in the order of creation  */
     char  **names;
     struct MValue **fields;
@@ -43,6 +44,11 @@ typedef struct MValue {
  * of the function line (or 'cfg' without one), NULL on an error (message in
  * err, with the line). */
 MValue *mfile_eval(const char *path, const char *const *extra, int nExtra, char *err, size_t errLen);
+/* Load the effective configuration from compiled C data and apply the inline
+ * overrides in order. Native evaluation never looks up script files. */
+MValue *radar_catalog_eval(const char *const *sets, int nSets, char *err, size_t errLen);
+MValue *radar_catalog_eval_from(const RadarCatalog *catalog, const char *const *sets,
+                                int nSets, char *err, size_t errLen);
 void    mvalue_free(MValue *v);
 
 /* Field of a struct by a dotted path ("rx.maxRange_m"), NULL if missing. */

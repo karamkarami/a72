@@ -77,63 +77,53 @@ chain while the Linux receiver captures the DDC stream.
 
 ## Configuration without MATLAB (`radar_export_config`)
 
-The **radar_export_config** CLion target reads `radar_config.m` and writes
-`config/radar_config.h` in the Linux project. It runs independently of the
-receiver executable. Rebuild **radar_receiver** after editing or regenerating
-the header. The executable can start from any working directory.
+The C receiver, Qt panel and command-line tools share the catalog in
+[config/radar_config.h](config/radar_config.h). The C project builds and runs
+without MATLAB, Octave or any `.m` file.
 
-Set `cfg.ant.nElements` and `cfg.ant.nBeams` in `radar_config.m` before
-export so that channel lists, weights and beam axes are generated together.
-Each export replaces the previous header, including any manual edits. The exported fields
-`cfg.nCh` and `cfg.nBeams` give the resulting dimensions. The receiver copies
-the compiled settings into its runtime configuration at startup.
-
-For a runtime override, export a legacy profile explicitly, for example
-`radar_export_config --out profile.bin`, then start the receiver with
-`--config profile.bin`.
-
-| Option | Meaning |
+| Field in `cfg` | Contents |
 |---|---|
-| `--config-m FILE` | the MATLAB configuration (default `../radar_config.m` of the project) |
-| `--out FILE` | output path (default `config/radar_config.h`, or give a `.bin` path for a legacy profile) |
-| `--set STATEMENT` | a MATLAB assignment run after the file, as a change of `cfg` before `export_receiver_config(cfg)` in MATLAB; repeatable, e.g. `--set "cfg.prf.mode = 'staggered';" --set "cfg.cfar.method = 'range';"` |
-| `--quiet` | print only errors |
+| `general` | Shared parameters, including board addresses, command/reply ports, timeout and retries |
+| `activeMode`, `activeName` | Startup mode ID and name |
+| `modeCount`, `modes` | One entry per available mode in the configured order |
+| `modes[i].number`, `.name` | The actual mode ID and its display name |
+| `modes[i].settings`, `.records` | The mode's parameters and selectable options, and the prepared receiver data for its defaults |
+
+The receiver selects an entry by its numeric ID. For example, with entries
+`[7, 0, 2]`, selecting mode 2 loads the third entry. The Qt panel shows the
+selected ID and name, and reads the allowed choices from that entry. A
+selection updates `radarMode` and `radarModeName` in that receiver's live
+`RadarConfig`. Its `catalog` reference keeps the shared settings and all mode
+entries accessible. The startup choice is stored in the compiled header.
+
+To make a new default configuration from C, build the **radar_export_config**
+target. Its repeatable `--set` option changes settings in memory.
+`--out` selects the output file and defaults to `config/radar_config.h`.
+Rebuild the receiver and other affected targets after replacing their header.
+After a manual edit to the source settings, the receiver can derive the new
+default from the catalog and input tables. Running the exporter once also
+updates the prepared records stored in the header.
 
 ```sh
-radar_receiver_linux/build/radar_export_config --set "cfg.mti.type = 'fir';" --set "cfg.report.dopplerInterp = true;"
+radar_receiver_linux/build/radar_export_config --set "cfg.board.replyPort = 5102;"
+cmake --build radar_receiver_linux/build
 ```
 
-How it works: `tools/mfile.c` evaluates `radar_config.m` as MATLAB would, for
-what a configuration file uses: the function line, assignments to `cfg`
-fields and variables (`root = fileparts(mfilename('fullpath'))`), comments
-and `...` lines, numbers, strings, matrices (`[0 40; 1000 40]`, `[1 -2 1]`),
-cell arrays, `struct(...)`, `fullfile`, `Inf`, arithmetic, comparisons and
-common functions (`sqrt`, `round`, `sind`, `min`, `max`, `linspace`, ...).
-A function file next to the calling file or in a folder of `addpath(...)`
-is run with its input arguments (the radar mode files
-`modes/radar_config_mode_<k>.m` through `apply_radar_mode.m`, with `feval`
-and `sprintf`), when it holds only assignments. A function it cannot
-evaluate (`target_scenario(cfg)`: the simulated targets, which the receiver
-does not need) is left unevaluated; it is an error only if the export needs
-that value. `if`/`for` blocks and indexed assignments
-(`x(2) = 1`) are refused with the line. Then `tools/export_config.c` does
-what `setup_radar.m` does for the export: it reads the input files of
-`cfg.files` (antenna pattern, DDC filters of the selected output rate, DBF
-matrix, stagger PRIs and MTI weights, phase codes and mismatch filters, the
-FIR clutter filter of `cfg.mti.type = 'fir'`), and derives the 3 dB
-azimuth beamwidth, the record timing and DDC sample times, the receive
-intervals, the pulse compression filters (Taylor-windowed LFM, phase code
-with the matched or the mismatch filter and its peak shift from the pulse
-after the DDC filters), range axes and the handover, the CFAR-tested cells,
-the CPI, the Doppler window, the noise gain and the looks of every Doppler
-bin (impulses through the MTI, the window and the DFT; the eigenvalues of
-the row covariance), the median/mean of the noise, the CFAR detector of
-`cfg.cfar.type` (CA, GO, SO, OS: cells per half window, rank, the factor
-from the Pfa by the incomplete beta function or the quadrature of
-`cfar_pfa.m`, root finding, the noise scale of the statistic), the tracker
-settings (EKF gates by the inverse incomplete gamma function; PMBM with
-IMM-UKF: densities, pruning, models, process noise, sigma-point weights,
-latency) and the plot extraction settings.
+The optional MATLAB command `export_receiver_config(cfg)` can also generate a
+catalog from the simulation settings. An explicit `.bin` destination in either
+exporter writes just the selected mode's receiver parameters for the legacy
+`radar_receiver --config profile.bin` interface. Binary profiles carry the
+receiver layout; the Qt mode list comes from the compiled catalog. The native
+exporter accepts `--config-m FILE` only as an explicit import into a legacy
+`.bin` profile. Use `export_receiver_config(cfg)` to migrate a set of MATLAB
+mode definitions into a complete C header.
+
+The native tools read calibration and coefficient tables in MAT format from
+the input files named by the catalog. These are binary data files. When moving
+the tools to a new machine, copy the `inputs/` directory and set
+`RADAR_DATA_ROOT` to its parent. The prepared receiver defaults for each mode
+are already in the header. Custom paths and settings that require different
+tables must point to the corresponding data files.
 
 A default input file whose `madeFor` does not match the configuration (for
 example after changing `cfg.ant.nElements`, `cfg.fc` or `cfg.adc.fs_Hz`) is
@@ -159,8 +149,8 @@ thresholds, channel selection, PRFs and tracker settings.
 
 `radar_generate_ddc` (`tools/generate_ddc.c`, a CLion run configuration of
 its own: choose **radar_generate_ddc** and press *Run*) does what
-`../generate_ddc_files.m` does: it reads `../radar_config.m` (the
-interpreter of `radar_export_config`, the input files of `cfg.files`),
+`../generate_ddc_files.m` does. It loads the compiled catalog and the input
+tables named in `cfg.files`,
 simulates every active PRI of the schedule (`cfg.sim.nScans`,
 `cfg.sim.sectors_deg`) up to the DDC output and writes the DDC files of the
 simulator, `ddc_<n>.mat` (I, Q int16 [nDdc x nElements], `hdr` with every
@@ -181,8 +171,7 @@ rounding and saturation of both stages). The PRIs run in parallel (OpenMP).
 
 | Option | Meaning |
 |---|---|
-| `--config-m FILE` | the MATLAB configuration (default `../radar_config.m`); `write_config_m(cfg, FILE)` writes a cfg changed in MATLAB |
-| `--set STATEMENT` | a MATLAB assignment after the file (repeatable), e.g. `--set "cfg.sim.sectors_deg = [20 45];"` |
+| `--set STATEMENT` | an assignment applied to the compiled settings (repeatable), e.g. `--set "cfg.sim.sectors_deg = [20 45];"` |
 | `--out FOLDER` | the DDC files (default `cfg.io.ddcFolder`) |
 | `--raw`, `--no-raw` | also / not the raw ADC data (default `cfg.io.saveRaw`) |
 | `--threads N` | PRIs in parallel (default: all cores) |
@@ -218,7 +207,7 @@ profiles, video, range-Doppler maps, detections, plots or tracks.
 | `--config FILE` | optional binary profile overriding the settings compiled from `config/radar_config.h` |
 | `--port N` | UDP port of the DDC stream (default 50000) |
 | `--format rddc\|vbdr` | packet format of the DDC stream (default: `cfg.udp.format` of the configuration; `vbdr`: the VBDR board, see below) |
-| `--config-m FILE`, `--config-set STMT`, `--no-board` | the Radar Settings of the PPI (see Radar Settings below) |
+| `--config-set STMT`, `--no-board` | the Radar Settings of the PPI (see Radar Settings below) |
 | `--record FILE` | also store every received datagram in FILE |
 | `--replay FILE` | read the datagrams from a recorded FILE instead of the network (as fast as possible) |
 | `--ppi` | show the interactive PPI (Qt build, see below) |
@@ -300,24 +289,16 @@ selection to all three. It shows *Mixed* when their settings differ. A
 thread of its own (`board_control.c`) writes every change to the board
 (`board_link.c`: `CNTL W 0xAA 0xVV` to `cfg.board.host:port`, answers on
 `cfg.board.replyPort`), reads it back, and keeps the confirmed settings of
-every mode until the program ends. A new radar mode, phase code, stagger
-pattern, RPM, F1 or F2 confirmed by the board gives a new receiver
-configuration: `radar_settings.c` evaluates `radar_config.m` with these
-settings (the export of `radar_export_config`, built into the receiver), the
-worker closes the open plots and goes on with it (the logger first writes
-what it has queued); the change goes to the console and to `log_info.txt`
-of a running log. At the start the receiver reads the registers of the
-board and only warns when they differ (nothing is written).
+every mode until the program ends. After a confirmed change, the worker
+loads the selected mode's receiver configuration, applies the confirmed
+options and updates the display. It logs the change to the console and to
+`log_info.txt` when recording. At startup the receiver reads back the board
+registers and reports any difference from its configuration.
 
 | Option | Meaning |
 |---|---|
-| `--config-m FILE` | `radar_config.m` with the modes (default `../radar_config.m` of this project) |
-| `--config-set STMT` | a MATLAB assignment run after it (repeatable): the `--set` statements the configuration file was exported with |
-| `--no-board` | no Radar Settings, no commands to the board |
-
-The Radar Settings panel reads the available modes from `radar_config.m`.
-After editing the mode files, export the header and rebuild to update the
-startup profile. The receiver applies board mode changes in memory.
+| `--config-set STMT` | Apply an override to the native catalog in memory. Repeat for additional settings. |
+| `--no-board` | Disable the Radar Settings section and board commands. |
 
 ## Outputs
 
@@ -514,7 +495,7 @@ Timing:
 ## Real-time simulator (`radar_live_sim`)
 
 `radar_live_sim` (a run configuration in CLion) is `radar_generate_ddc` in
-real time: it simulates every PRI of `../radar_config.m` (targets, terrain
+real time: it simulates every PRI of the selected catalog mode (targets, terrain
 clutter, leakage, STC, noise, ADC, fixed-point DDC) and sends it to the
 receiver at its PRI time, in the format of `cfg.udp.format` (RDDC or VBDR),
 until Ctrl+C. Producer threads (`--threads`, default all cores) simulate the
@@ -524,7 +505,7 @@ board: every command is printed, the registers are kept and read back).
 
 A write of the radar mode, the phase code, F1, F2, the stagger pattern or,
 with `cfg.board.sendRpm = true`, the rotation speed (0x32) changes the
-simulation: 0.3 s after the last command it evaluates `radar_config.m` with
+simulation: 0.3 s after the last command it loads the selected catalog mode with
 the new settings, drops the PRIs simulated ahead and goes on from the time,
 azimuth and pulse number reached. STC, gain and the operation mode are only
 stored. With the receiver's PPI (Radar Settings) this gives a closed loop:
@@ -532,14 +513,14 @@ choose another mode in the PPI, the simulator switches, the receiver
 uses the new input configuration.
 
 ```sh
-radar_live_sim                                        # cfg.udp, cfg.board of ../radar_config.m, until Ctrl+C
+radar_live_sim                                        # compiled UDP and board defaults, until Ctrl+C
 radar_live_sim --format vbdr --set "cfg.ant.nElements = 1;" --fidelity fast
 radar_live_sim --set "cfg.sim.sectors_deg = [20 60];" --speed 0.25 --threads 2
 ```
 
 | Option | Default | Meaning |
 |---|---|---|
-| `--config-m FILE`, `--set STMT` | `../radar_config.m` | as `radar_generate_ddc` |
+| `--set STMT` | compiled catalog | as `radar_generate_ddc` |
 | `--host H`, `--port N` | `cfg.udp.host`, `cfg.udp.port` | the receiver |
 | `--format rddc\|vbdr` | `cfg.udp.format` | packet format |
 | `--payload BYTES` | `cfg.udp.payloadBytes` (VBDR: `cfg.udp.vbdr.payloadBytes`) | bytes per datagram |

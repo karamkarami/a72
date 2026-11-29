@@ -8,10 +8,7 @@
  *     --format rddc|vbdr     packet format of the DDC stream (default: of the configuration,
  *                            cfg.udp.format): 'rddc' or 'vbdr' (the VBDR board, README)
  *   Radar Settings of the PPI (tab Controls; the VBDR board, README "VBDR stream and board control"):
- *     --config-m FILE        radar_config.m of the modes (default ../radar_config.m of this project):
- *                            the settings of every mode and the configuration of a new mode
- *     --config-set STMT      a MATLAB assignment run after it (repeatable, as radar_export_config --set;
- *                            give the ones the configuration file was exported with)
+ *     --config-set STMT      override a compiled setting (repeatable, as radar_export_config --set)
  *     --no-board             no Radar Settings (no commands to the board)
  *     --record FILE          also store the received datagrams in FILE
  *     --replay FILE          read the datagrams from FILE instead of the network
@@ -61,10 +58,7 @@
  *     --mlock                lock the memory of the process (no page faults)
  */
 #include "radar_rx.h"
-
-#ifndef RADAR_SOURCE_DIR
-#  define RADAR_SOURCE_DIR "."
-#endif
+#include "config_records.h"
 
 #include <math.h>
 #include <signal.h>
@@ -75,7 +69,6 @@
 typedef struct {
     const char *configPath, *recordPath, *replayPath, *snapshotPath;
     const char *format;           /* --format (NULL: of the configuration) */
-    const char *configM;          /* --config-m */
     const char *configSets[16];   /* --config-set */
     int nConfigSets, noBoard;
     const char *serialDevice, *serialContent, *plotsCsv, *detectionsCsv, *tracksCsv, *mf, *ppiShow, *ppiTab, *ppiRdPlot;
@@ -124,7 +117,7 @@ static void usage(void)
 {
     puts("Capture DDC samples at the DBF input. Plot extraction and tracking receive empty inputs.\n"
          "usage: radar_receiver [--config FILE] [--port N] [--format rddc|vbdr] [--record FILE] [--replay FILE]\n"
-         "                      [--config-m FILE] [--config-set STMT]... [--no-board]\n"
+         "                      [--config-set STMT]... [--no-board]\n"
          "                      [--ppi] [--ppi-snapshot FILE] [--ppi-show plots|detections|both|video|dbf|slc|mf]\n"
          "                      [--ppi-beam N] [--ppi-tab ppi|rd] [--ppi-rd-rate HZ]\n"
          "                      [--ppi-rd-plot spectrum|range]\n"
@@ -162,8 +155,10 @@ static int parse_options(int argc, char **argv, Options *o)
         if      (!strcmp(a, "--config"))         TAKE(o->configPath = v);
         else if (!strcmp(a, "--port"))           TAKE(o->port = atoi(v));
         else if (!strcmp(a, "--format"))         TAKE(o->format = v);
-        else if (!strcmp(a, "--config-m"))       TAKE(o->configM = v);
-        else if (!strcmp(a, "--config-set"))     TAKE((o->nConfigSets < 16 ? (void)(o->configSets[o->nConfigSets++] = v) : (void)0));
+        else if (!strcmp(a, "--config-set")) {
+            if (o->nConfigSets >= 16) { fprintf(stderr, "at most 16 --config-set values are supported\n"); return -1; }
+            TAKE(o->configSets[o->nConfigSets++] = v);
+        }
         else if (!strcmp(a, "--no-board"))       o->noBoard = 1;
         else if (!strcmp(a, "--record"))         TAKE(o->recordPath = v);
         else if (!strcmp(a, "--replay"))         TAKE(o->replayPath = v);
@@ -529,7 +524,7 @@ static void print_timing(const App *app, const Processor *proc, const UdpInput *
                 (unsigned long long)t.skipped, (unsigned long long)queueDrops);
     if (t.rejected)
         fprintf(stderr, "PRIs ignored: %llu (their DDC layout differs from the configuration: export it again "
-                "with export_receiver_config.m)\n", (unsigned long long)t.rejected);
+                "with radar_export_config)\n", (unsigned long long)t.rejected);
 }
 
 /* Sets the CFAR threshold [dB], not below the threshold of cfg.cfar.maxPfa
@@ -577,7 +572,7 @@ static void block_names(const RadarConfig *cfg, char *det, size_t detLen, char *
     else snprintf(trk, trkLen, "Track EKF %dD %s", cfg->trackDim, cfg->trackModel == TRACK_CA ? "CA" : "CV");
 }
 
-/* Radar Settings of the PPI: the settings of the modes from radar_config.m and the board control
+/* Radar Settings of the PPI: the compiled mode catalog and the board control
  * thread, which first reads the settings of the board (no command is written at the start). */
 static void start_board(App *app)
 {
@@ -585,9 +580,8 @@ static void start_board(App *app)
     char err[1024];
     BoardInfo *bi = calloc(1, sizeof *bi);
     if (!bi) return;
-    const char *mPath = app->opt.configM ? app->opt.configM : RADAR_SOURCE_DIR "/../radar_config.m";
-    if (board_info_load(mPath, app->opt.configSets, app->opt.nConfigSets, bi, err, sizeof err) != 0) {
-        fprintf(stderr, "Radar Settings off (the modes of %s: %s)\n", mPath, err);
+    if (board_info_load(app->cfg.catalog, app->opt.configSets, app->opt.nConfigSets, bi, err, sizeof err) != 0) {
+        fprintf(stderr, "Radar Settings off: %s\n", err);
         free(bi);
         return;
     }
@@ -597,7 +591,7 @@ static void start_board(App *app)
     if (!app->board) fprintf(stderr, "Radar Settings off: %s\n", err);
     else {
         fprintf(stderr, "Radar Settings: board %s:%d, answers on UDP port %d, %d mode(s) of %s\n", bi->host, bi->port,
-                bi->replyPort, bi->nModes, mPath);
+                bi->replyPort, bi->nModes, embeddedConfigSource);
         board_control_request(app->board, BOARD_REQ_CHECK, 0, 0, NULL);
     }
     free(bi);
@@ -606,9 +600,9 @@ static void start_board(App *app)
 #endif
 
 /* Install a new mode on the capture thread. Each pending log record owns its data. */
-static int change_config(App *app, Processor **active, RadarConfig *next, int mode, const ProcessorCallbacks *cb,
-                         int threads)
+static int change_config(App *app, Processor **active, RadarConfig *next, const ProcessorCallbacks *cb, int threads)
 {
+    const int mode = next->radarMode;
     apply_options(app, next);
     if (next->udpFormat == UDP_FORMAT_VBDR && next->chNeeded > 4) {
         fprintf(stderr, "Radar Settings: mode %d uses the element %d, the VBDR stream carries 4: not used\n", mode,
@@ -630,8 +624,8 @@ static int change_config(App *app, Processor **active, RadarConfig *next, int mo
     processor_destroy(*active);
     *active = replacement;
     radar_config_free(&previous);
-    fprintf(stderr, "Radar mode %d in use: DDC %d samples, short %d / long %d range cells, CPI %d pulses, %.3g rpm\n",
-            app->cfg.radarMode, app->cfg.nDdc, app->cfg.pulse[0].nRange, app->cfg.pulse[1].nRange, app->cfg.cpiLength,
+    fprintf(stderr, "Radar mode %d %s in use: DDC %d samples, short %d / long %d range cells, CPI %d pulses, %.3g rpm\n",
+            app->cfg.radarMode, app->cfg.radarModeName, app->cfg.nDdc, app->cfg.pulse[0].nRange, app->cfg.pulse[1].nRange, app->cfg.cpiLength,
             app->cfg.rate_dps * 60.0 / 360.0);
     return 1;
 }
@@ -758,9 +752,8 @@ static int worker(void *arg)
                 if (app->log) logger_note(app->log, text);
             }
             RadarConfig next;
-            int mode = 0;
-            if (board_control_take_config(app->board, &next, &mode, NULL) &&
-                change_config(app, &proc, &next, mode, &cb, threads)) {
+            if (board_control_take_config(app->board, &next, NULL, NULL) &&
+                change_config(app, &proc, &next, &cb, threads)) {
                 default_dB = 10.0 * log10(app->cfg.alpha);
                 report_cfar(app, proc, default_dB, 1);
 #ifdef RADAR_WITH_QT
@@ -883,8 +876,14 @@ int main(int argc, char **argv)
         fprintf(stderr, "--config expects a legacy .bin file. To use a header, replace config/radar_config.h and rebuild the receiver.\n");
         return 2;
     }
-    int loaded = configPath ? radar_config_load(configPath, &app.cfg, err, sizeof err)
-                            : radar_config_load_default(&app.cfg, err, sizeof err);
+    int loaded;
+    if (configPath) {
+        loaded = radar_config_load(configPath, &app.cfg, err, sizeof err);
+    } else {
+        loaded = app.opt.nConfigSets ? RADAR_CONFIG_REBUILD : radar_config_load_default(&app.cfg, err, sizeof err);
+        if (loaded == RADAR_CONFIG_REBUILD)
+            loaded = radar_export_run(radar_catalog(), app.opt.configSets, app.opt.nConfigSets, &app.cfg, err, sizeof err);
+    }
     if (loaded != 0) {
         fprintf(stderr, "configuration: %s\n", err);
         return 1;
@@ -906,7 +905,8 @@ int main(int argc, char **argv)
     }
     fprintf(stderr, "DDC stream: %s format, UDP port %d\n", app.cfg.udpFormat == UDP_FORMAT_VBDR ? "VBDR" : "RDDC",
             app.opt.port);
-    fprintf(stderr, "Radar mode %d; DDC record %s: %d samples, the first at %.3f us", app.cfg.radarMode,
+    fprintf(stderr, "Radar mode %d%s%s; DDC record %s: %d samples, the first at %.3f us", app.cfg.radarMode,
+            app.cfg.radarModeName[0] ? " " : "", app.cfg.radarModeName,
             app.cfg.ddcManual ? "manual" : "automatic", app.cfg.nDdc,
             app.cfg.ddcT0_s * 1e6);
     for (int i = 0; i < N_PULSES; i++)

@@ -5,11 +5,11 @@
  * leakage, STC, noise, ADC, fixed-point DDC), but instead of files every PRI goes to the receiver over UDP at
  * its PRI time, as the board would send it, until Ctrl+C.
  *
- *   radar_live_sim [--config-m FILE] [--set STATEMENT]... [--host H] [--port N]
+ *   radar_live_sim [--set STATEMENT]... [--host H] [--port N]
  *                  [--format rddc|vbdr] [--payload BYTES] [--threads N] [--targets FILE.csv]
  *                  [--fidelity full|fast] [--board-port N] [--board-reply HOST:PORT] [--no-board]
  *                  [--max-pulses N] [--duration S] [--speed X] [--quiet]
- *     --config-m, --set, --targets, --threads   as radar_generate_ddc
+ *     --set, --targets, --threads   as radar_generate_ddc
  *     --host, --port     the receiver (default cfg.udp.host, cfg.udp.port)
  *     --format           'rddc' or 'vbdr' (default cfg.udp.format)
  *     --payload BYTES    bytes per datagram (default cfg.udp.payloadBytes, VBDR: cfg.udp.vbdr.payloadBytes
@@ -38,7 +38,7 @@
  * and answered; the registers start with the settings of the simulation. A write of the radar mode,
  * the phase code, F1, F2, the stagger pattern or (cfg.board.sendRpm) the rotation speed changes the
  * simulation (when no further command came for 0.3 s): the configuration of the new settings is
- * set up (radar_config.m with cfg.modes.active and the settings), the PRIs simulated ahead are
+ * set up from the compiled mode and its settings, the PRIs simulated ahead are
  * dropped, and the schedule goes on from the time and azimuth reached (pulse numbers continue).
  * STC, gain and the operation mode are only stored and answered.
  */
@@ -305,30 +305,6 @@ static int work_alloc(Work *wk, const Radar *s, const Clutter *C)
     return wk->x && wk->adc && wk->I && wk->Q && wk->xI && wk->xQ && wk->y1 ? 0 : -1;
 }
 
-static void pattern_free(Pattern *p) { free(p->x); free(p->g_dB); }
-
-static void radar_free(Radar *s)
-{
-    free(s->cosNco); free(s->msinNco); free(s->stc); free(s->rxSample); free(s->pri); free(s->scanPri);
-    free(s->jamPow); free(s->jamBw); free(s->jamFc); free(s->jamAz); free(s->jamEl); free(s->jamLambda); free(s->fLOs);
-    if (s->jamFft.n) fft_free(&s->jamFft);
-    free(s->h1); free(s->h2);
-    for (int p = 0; p < 2; p++) {
-        free(s->loShift[p]);
-        free(s->w[p].codeRe); free(s->w[p].codeIm); free(s->w[p].misRe); free(s->w[p].misIm);
-    }
-    pattern_free(&s->az); pattern_free(&s->txEl); pattern_free(&s->elElem);
-    memset(s, 0, sizeof *s);
-}
-
-static void clutter_free(Clutter *C)
-{
-    free(C->az); free(C->range); free(C->delay); free(C->groupEl); free(C->rowStart); free(C->cellRow);
-    free(C->cellRange); free(C->cellGroup); free(C->rhoRe); free(C->rhoIm); free(C->fd); free(C->dcRe); free(C->dcIm);
-    for (int i = 0; i < 2; i++) { free(C->steer[i]); free(C->txRe[i]); free(C->txIm[i]); }
-    memset(C, 0, sizeof *C);
-}
-
 /* ------------------------------------------------------------------------ */
 /* The simulator                                                             */
 /* ------------------------------------------------------------------------ */
@@ -348,7 +324,6 @@ typedef struct {
 
 typedef struct {
     /* configuration */
-    const char  *mPath;
     const char **baseSets;
     int          nBase;
     BoardInfo    bi;
@@ -416,7 +391,7 @@ static void sched_next(Live *L, Pri *pr, double *prevPri, double *azUOut)
     L->nextAzU = azU + s->rate * pr->pri;
 }
 
-/* Evaluates radar_config.m with the settings (mode, set) and sets everything up. On an error the
+/* Loads the compiled mode with its overrides and sets everything up. On an error the
  * message is printed and the old setup stays (returns -1). */
 static int live_build(Live *L, int mode, const ModeSettings *set, int first)
 {
@@ -428,7 +403,7 @@ static int live_build(Live *L, int mode, const ModeSettings *set, int first)
         const int ns = board_config_statements(&L->bi, mode, set, st, 8);
         for (int i = 0; i < ns; i++) sets[n++] = st[i];
     }
-    MValue *cfg = mfile_eval(L->mPath, sets, n, err, sizeof err);
+    MValue *cfg = radar_catalog_eval_from(L->bi.catalog, sets, n, err, sizeof err);
     if (!cfg || cfg->type != MV_STRUCT) {
         fprintf(stderr, "radar_live_sim: %s\n", cfg ? "the configuration is not a struct" : err);
         if (cfg) mvalue_free(cfg);
@@ -656,10 +631,10 @@ typedef struct {
 } LiveOpts;
 
 /* The defaults of the options from the configuration (cfg.udp, cfg.board, cfg.sim.liveFidelity). */
-static int live_defaults(const char *mPath, const char *const *sets, int nSets, LiveOpts *o)
+static int live_defaults(const char *const *sets, int nSets, LiveOpts *o)
 {
     char err[1024];
-    MValue *c0 = mfile_eval(mPath, sets, nSets, err, sizeof err);
+    MValue *c0 = radar_catalog_eval(sets, nSets, err, sizeof err);
     if (!c0 || c0->type != MV_STRUCT) {
         fprintf(stderr, "radar_live_sim: %s\n", c0 ? "the configuration is not a struct" : err);
         if (c0) mvalue_free(c0);
@@ -696,18 +671,17 @@ static int live_defaults(const char *mPath, const char *const *sets, int nSets, 
 
 static void live_usage(void)
 {
-    puts("usage: radar_live_sim [--config-m FILE] [--set STATEMENT]... [--host H] [--port N] [--format rddc|vbdr]\n"
+    puts("usage: radar_live_sim [--set STATEMENT]... [--host H] [--port N] [--format rddc|vbdr]\n"
          "                      [--payload BYTES] [--threads N] [--targets FILE.csv] [--fidelity full|fast]\n"
          "                      [--board-port N] [--board-reply HOST:PORT] [--no-board] [--max-pulses N]\n"
          "                      [--duration S] [--speed X] [--quiet]\n"
-         "  Simulates the PRIs of radar_config.m (as radar_generate_ddc) and sends every one to the receiver at\n"
+         "  Simulates the PRIs configured in radar_config.h and sends every one to the receiver at\n"
          "  its PRI time, until Ctrl+C; answers the board commands of the receiver and changes the mode and its\n"
          "  settings with them (README \"radar_live_sim\").");
 }
 
 int main(int argc, char **argv)
 {
-    const char *mPath = RADAR_SOURCE_DIR "/../radar_config.m";
     const char **sets = calloc((size_t)argc + 1, sizeof(char *));
     const char *host = NULL, *format = NULL, *fidelity = NULL, *boardReply = NULL, *targetsCsv = NULL;
     int port = 0, payload = 0, nThreads = 0, boardPort = 0, noBoard = 0, nSets = 0;
@@ -715,8 +689,7 @@ int main(int argc, char **argv)
     double duration = 0, speed = 1;
     for (int i = 1; i < argc; i++) {
         const char *a = argv[i], *v = i + 1 < argc ? argv[i + 1] : NULL;
-        if (!strcmp(a, "--config-m") && v) { mPath = v; i++; }
-        else if (!strcmp(a, "--set") && v) { sets[nSets++] = v; i++; }
+        if (!strcmp(a, "--set") && v) { sets[nSets++] = v; i++; }
         else if (!strcmp(a, "--host") && v) { host = v; i++; }
         else if (!strcmp(a, "--port") && v) { port = atoi(v); i++; }
         else if (!strcmp(a, "--format") && v) { format = v; i++; }
@@ -735,19 +708,18 @@ int main(int argc, char **argv)
         else { fprintf(stderr, "unknown option %s\n", a); live_usage(); free(sets); return 2; }
     }
     static Live L;
-    L.mPath = mPath;
     L.baseSets = sets;
     L.nBase = nSets;
     L.targetsCsv = targetsCsv;
     char err[1024];
     /* the settings of the modes (radar_settings.c) and the common ones of the configuration */
-    if (board_info_load(mPath, sets, nSets, &L.bi, err, sizeof err) != 0) {
+    if (board_info_load(radar_catalog(), sets, nSets, &L.bi, err, sizeof err) != 0) {
         fprintf(stderr, "radar_live_sim: %s\n", err);
         return 1;
     }
     L.haveBi = 1;
     LiveOpts o = { host, format, fidelity, boardReply, port, payload, boardPort, 0, "", "", 0, 0 };
-    if (live_defaults(mPath, sets, nSets, &o) != 0) return 2;
+    if (live_defaults(sets, nSets, &o) != 0) return 2;
     if (!(speed > 0)) { fprintf(stderr, "--speed must be positive\n"); return 2; }
     const int vbdr = o.vbdr;
     L.fast = o.fast;
@@ -766,7 +738,7 @@ int main(int argc, char **argv)
     const ModeInfo *m0 = board_mode_info(&L.bi, L.mode);
     if (!m0) { fprintf(stderr, "radar_live_sim: mode %d is not in cfg.modes.available\n", L.mode); return 1; }
     L.set = m0->defaults;
-    if (!g_quiet) printf("Reading %s\n", mPath);
+    if (!g_quiet) puts("Configuration: compiled config/radar_config.h");
     if (live_build(&L, L.mode, NULL, 1) != 0) return 1;
     L.nextPulse = 1;
     L.nextAzU = L.s.az0;
@@ -960,6 +932,11 @@ int main(int argc, char **argv)
     free(buf);
     free(thr);
     for (int i = 0; i < LIVE_RING; i++) free(L.ring[i].iq);
+    radar_free(&L.s);
+    if (L.haveClut) clutter_free(&L.clut);
+    targets_free(L.tg, L.nTg);
+    free(L.sect);
+    mvalue_free(L.cfg);
     free(sets);
     return 0;
 }
