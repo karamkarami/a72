@@ -10,6 +10,8 @@ cleanup = onCleanup(@() restore_test_environment(folder, priorPath));
 header = fullfile(folder, 'radar_config.h');
 settings = radar_config();
 mismatchWave = settings.wave;
+settings.files.phaseCode = fullfile(folder, 'base_filters.mat');
+make_input_files(settings, 'phaseCode');
 mismatchFile = settings.files.phaseCode;
 % A custom mode derives a value from a common field and defines an option
 % that must not leak into other modes, even after MATLAB has run this mode.
@@ -35,8 +37,9 @@ settings.ant.rpm = 12;              % an edit to the active mode survives export
 settings.headerProbe.limits = [-0.0, Inf, -Inf, NaN, realmax, realmin];
 settings.headerProbe.range = [realmax, realmin]; % neither a shared 64-bit scale nor float32 covers both
 settings.headerProbe.fraction = [-0.25, 0.75];
-original = load(settings.files.dbf, 'W', 'beamEl_deg');
 settings.files.dbf = fullfile(folder, 'weights.mat');
+make_input_files(settings, 'dbf');
+original = load(settings.files.dbf, 'W', 'beamEl_deg');
 canCompile = isunix && system('command -v cc >/dev/null 2>&1') == 0;
 for exponent = [-15, -13]
     matrix = original;
