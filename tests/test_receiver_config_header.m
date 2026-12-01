@@ -9,6 +9,8 @@ priorPath = path;
 cleanup = onCleanup(@() restore_test_environment(folder, priorPath));
 header = fullfile(folder, 'radar_config.h');
 settings = radar_config();
+mismatchWave = settings.wave;
+mismatchFile = settings.files.phaseCode;
 % A custom mode derives a value from a common field and defines an option
 % that must not leak into other modes, even after MATLAB has run this mode.
 modeFolder = fullfile(folder, 'modes');
@@ -45,6 +47,15 @@ for exponent = [-15, -13]
         matrix.W = real(matrix.W);               % the custom binary record is real-only
         matrix.W(1, 1) = 3;                      % still requires scaled int16 (real, zero imaginary)
         matrix.W(2, 1) = -2.5;
+        % Supply a real short-pulse and a complex long-pulse mismatch filter.
+        % Their widely separated components cannot share a lossless int64 scale.
+        settings.wave = mismatchWave;
+        filters = load(mismatchFile, 'shortCode*', 'longCode*', 'shortMismatch*', 'longMismatch*');
+        filters.shortMismatch_1 = real(filters.shortMismatch_1);
+        filters.shortMismatch_1(1) = 2^-100;
+        filters.longMismatch_1(1) = complex(-2^-101, 2^-100);
+        settings.files.phaseCode = fullfile(folder, 'filters.mat');
+        save(settings.files.phaseCode, '-struct', 'filters', '-v7');
     end
     save(settings.files.dbf, '-struct', 'matrix', '-v7');
     export_receiver_config(settings, header);

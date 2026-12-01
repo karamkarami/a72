@@ -42,7 +42,7 @@ base = collect_fields(general);
 base.modes.available = cfg.modes.available;
 
 fprintf(fid, ['/* Receiver configuration. Arrays are column-major. Fixed codes represent code * 2^exponent.\n' ...
-              ' * DBF weights are signed IQ16 pairs. Other fields use lossless integer codes when possible. */\n' ...
+              ' * DBF weights are signed IQ16 pairs. Compression taps always use signed fixed point. */\n' ...
               '#ifndef RADAR_CONFIG_H\n#define RADAR_CONFIG_H\n\n#include <math.h>\n' ...
               '#include "catalog_types.h"\n\n']);
 generalChecksum = write_fields(fid, 'radar_general', general, root);
@@ -143,7 +143,7 @@ elseif isnumeric(v) || islogical(v)
     end
     bytes = [uint8(0), le_bytes(uint32(size(v))), numbers];
     fprintf(fid, '{.kind = RADAR_NUMBER, .rows = %d, .cols = %d, .numbers = ', size(v, 1), size(v, 2));
-    write_numbers(fid, double(v(:)), false);
+    write_numbers(fid, double(v(:)), '');
     fprintf(fid, '}');
 elseif iscell(v) || (isstruct(v) && ~isscalar(v))
     items = cell(1, numel(v));
@@ -186,18 +186,18 @@ fprintf(fid, 'static const RadarCatalogRecord radar_mode_%d_records[] = {\n', id
 for k = 1:numel(records)
     name = records{k}{1};
     value = records{k}{2};
-    iq16 = strcmp(name, 'W');
-    isComplex = iq16 || ~isreal(value);
+    isComplex = strcmp(name, 'W') || ~isreal(value);
     data = double(value(:));
     if isComplex, data = [real(data).'; imag(data).']; end
     fprintf(fid, '    {%s, %d, %d, %d, ', c_string(name), isComplex, size(value, 1), size(value, 2));
-    write_numbers(fid, data(:), iq16);
+    write_numbers(fid, data(:), name);
     fprintf(fid, '},\n');
 end
 fprintf(fid, '};\n\n');
 end
 
-function write_numbers(fid, data, iq16)
+function write_numbers(fid, data, name)
+iq16 = strcmp(name, 'W');
 if iq16
     if any(~isfinite(data)), error('DBF weights must be finite for IQ16 storage.'); end
     exponent = -15;
@@ -215,6 +215,18 @@ if iq16
     type = 'RadarComplexI16';
 else
     [format, type, codes, exponent] = lossless_codes(data);
+    if strcmp(format, 'RADAR_F64') && any(strcmp(name, {'short_taps', 'long_taps'}))
+        if any(~isfinite(data)), error('Nonfinite compression coefficient in %s.', name); end
+        % Scale both components together. Work from binary mantissas so tiny
+        % finite coefficients never require constructing 2^1074.
+        format = 'RADAR_I64'; type = 'int64_t'; codes = zeros(size(data));
+        nz = data ~= 0;
+        if any(nz)
+            [fraction, powers] = log2(data(nz));
+            exponent = max(-1074, max(powers) - 63);
+            codes(nz) = round(pow2(fraction, powers - exponent));
+        end
+    end
 end
 fprintf(fid, '{%s, %d, %d, ', format, exponent, numel(data));
 if isempty(data), fprintf(fid, 'NULL}'); return; end

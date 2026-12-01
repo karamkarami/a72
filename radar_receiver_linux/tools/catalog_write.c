@@ -70,7 +70,7 @@ static void put_numbers(FILE *f, const double *values, size_t count, RadarNumber
             } else if (format == RADAR_F64) {
                 put_number(f, values[j]);
             } else {
-                put_integer(f, (int64_t)scalbn(values[j], -exponent));
+                put_integer(f, radar_fixed_code(values[j], exponent));
             }
         }
         fputc('}', f);
@@ -322,8 +322,9 @@ int radar_write_catalog(FILE *f, const MValue *active, const ExportedMode *modes
             const size_t components = (size_t)r->rows * r->cols * (r->isComplex ? 2u : 1u);
             RadarNumberFormat format;
             int exponent;
-            if ((weight && !r->isComplex) || !radar_numbers_format(r->data, components, weight, &format, &exponent)) {
-                snprintf(err, errLen, "mode %d: DBF weights must be finite complex I/Q values", mode->number);
+            if ((weight && !r->isComplex) ||
+                !radar_record_numbers_format(r->name, r->data, components, &format, &exponent)) {
+                snprintf(err, errLen, "mode %d: '%s' requires finite fixed-point coefficients", mode->number, r->name);
                 return -1;
             }
             fputs("        {", f);

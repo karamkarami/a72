@@ -4,6 +4,7 @@
 #include "tracker_ekf.h"
 #include "mfile.h"
 #include "catalog_numeric.h"
+#include "config_records.h"
 #include RADAR_CONFIG_HEADER
 
 #include <math.h>
@@ -14,6 +15,8 @@
 #include <string.h>
 
 #define CHECK(expr) do { if (!(expr)) { fprintf(stderr, "FAIL line %d: %s\n", __LINE__, #expr); exit(1); } } while (0)
+
+#include "check_filter_taps.h"
 
 /* Fixed-point storage ends at configuration import. Plot measurements and the
  * tracker state and covariance use the original double-precision interface. */
@@ -89,6 +92,9 @@ static void check_binary(const char *path, const RadarCatalogMode *mode)
                 CHECK(radar_number_at(&r->values, 2 * k) == weights[k].re * unit);
                 CHECK(radar_number_at(&r->values, 2 * k + 1) == weights[k].im * unit);
             }
+        } else if (strcmp(name, "short_taps") == 0 || strcmp(name, "long_taps") == 0) {
+            CHECK(binaryComplex == (int)r->isComplex);
+            check_filter_taps(f, &r->values, read_double);
         } else {
             CHECK(binaryComplex == (int)r->isComplex && r->values.format != RADAR_IQ16);
             for (size_t k = 0; k < count * (1 + r->isComplex); k++) {
@@ -123,13 +129,14 @@ static void check_mode(const char *const *overrides, int count, int number, cons
 
 int main(int argc, char **argv)
 {
-    CHECK(argc == 2);
+    CHECK(argc == 3);
     CHECK(cfg.modeCount == 2 && cfg.activeMode == 2 && strcmp(cfg.activeName, "long_range_mode") == 0);
     const RadarCatalogMode *mode = &cfg.modes[0], *other = &cfg.modes[1];
     CHECK(mode->number == 2 && strcmp(mode->name, cfg.activeName) == 0);
     CHECK(other->number == 0 && strcmp(other->name, "medium_mode") == 0);
     CHECK(radar_number_at(&record(other, "radarMode")->values, 0) == other->number);
     check_binary(argv[1], mode);
+    check_binary(argv[2], other);
     check_mode(NULL, 0, mode->number, mode->name, "lfm");
     const char *change[] = { "cfg.modes.active = 0; cfg = apply_radar_mode(cfg);" };
     check_mode(change, 1, other->number, other->name, "phasecode");
@@ -137,9 +144,17 @@ int main(int argc, char **argv)
     char err[512];
     CHECK(radar_catalog_eval(missing, 1, err, sizeof err) == NULL && err[0] != '\0');
 
-    RadarConfig embedded, file;
+    RadarConfig embedded, file, rebuilt;
     CHECK(radar_config_load_default(&embedded, err, sizeof err) == 0);
     CHECK(radar_config_load(argv[1], &file, err, sizeof err) == 0);
+    CHECK(radar_export_run(&cfg, NULL, 0, &rebuilt, err, sizeof err) == 0);
+    for (int p = 0; p < N_PULSES; p++) {
+        CHECK(embedded.pulse[p].nTaps > 0 && embedded.pulse[p].nTaps == rebuilt.pulse[p].nTaps);
+        const size_t bytes = (size_t)embedded.pulse[p].nTaps * sizeof *embedded.pulse[p].tapsRe;
+        CHECK(memcmp(embedded.pulse[p].tapsRe, rebuilt.pulse[p].tapsRe, bytes) == 0);
+        CHECK(memcmp(embedded.pulse[p].tapsIm, rebuilt.pulse[p].tapsIm, bytes) == 0);
+    }
+    radar_config_free(&rebuilt);
     CHECK(embedded.radarMode == mode->number && embedded.radarMode == file.radarMode);
     CHECK(strcmp(embedded.radarModeName, mode->name) == 0);
 

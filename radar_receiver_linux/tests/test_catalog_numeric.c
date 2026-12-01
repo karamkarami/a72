@@ -69,6 +69,30 @@ static void test_iq16(void)
     CHECK(!radar_numbers_valid(&(RadarNumbers){.format = RADAR_IQ16, .count = 1, .data = iq}, 1));
 }
 
+static void test_filter_storage(void)
+{
+    const double values[] = {1, -1, 0x1p-63, -0x1p-63, 0x1p-66, -0.0};
+    const int64_t full = INT64_C(1) << 62;
+    const int64_t codes[] = {full, -full, 1, -1, 0, 0};
+    RadarNumberFormat format;
+    int exponent;
+    CHECK(radar_record_numbers_format("short_taps", values, 6, &format, &exponent));
+    CHECK(format == RADAR_I64 && exponent == -62);
+    for (size_t i = 0; i < 6; i++) CHECK(radar_fixed_code(values[i], exponent) == codes[i]);
+    CHECK(radar_record_numbers_format("long_taps", (const double[]){0.25, -0.75}, 2, &format, &exponent));
+    CHECK(format == RADAR_I16 && exponent == -2);
+    CHECK(radar_record_numbers_format("long_taps", (const double[]){-0.0, DBL_TRUE_MIN}, 2, &format, &exponent));
+    CHECK(format == RADAR_I64 && exponent == DBL_MIN_EXP - DBL_MANT_DIG);
+    CHECK(radar_fixed_code(DBL_TRUE_MIN, exponent) == 1);
+    CHECK(radar_record_numbers_format("long_taps", (const double[]){DBL_MAX, DBL_TRUE_MIN}, 2, &format, &exponent));
+    CHECK(format == RADAR_I64 && exponent == DBL_MAX_EXP - 63);
+    CHECK(ldexp((double)radar_fixed_code(DBL_MAX, exponent), exponent) == DBL_MAX);
+    CHECK(radar_fixed_code(DBL_TRUE_MIN, exponent) == 0);
+    CHECK(!radar_record_numbers_format("short_taps", (const double[]){NAN}, 1, &format, &exponent));
+    CHECK(!radar_record_numbers_format("long_taps", (const double[]){INFINITY}, 1, &format, &exponent));
+    CHECK(radar_record_numbers_format("long_pulse", values, 6, &format, &exponent) && format == RADAR_F64);
+}
+
 int main(void)
 {
     exact((const double[]){-32768, 32767, 0, 32767}, 4, RADAR_I16, 0);
@@ -89,5 +113,6 @@ int main(void)
                                    .data = (const int16_t[]){4}};
     CHECK(!radar_numbers_valid(&overflow, 1));
     test_iq16();
+    test_filter_storage();
     return 0;
 }

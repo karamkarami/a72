@@ -463,6 +463,12 @@ static void test_bad_catalog_record(void)
     record = (RadarCatalogRecord){"W", 1, 1, 1, {.format = RADAR_F64, .count = 2, .data = iq}};
     CHECK(radar_config_load_mode(&catalog, mode.number, &decoded, err, sizeof err) == -1 &&
           strstr(err, "invalid numeric storage"), "require complex int16 for native DBF weights: %s", err);
+    const char *names[] = {"short_taps", "long_taps"};
+    for (size_t i = 0; i < sizeof names / sizeof names[0]; i++) {
+        strcpy(record.name, names[i]);
+        CHECK(radar_config_load_mode(&catalog, mode.number, &decoded, err, sizeof err) == -1 &&
+              strstr(err, "invalid numeric storage"), "reject floating-point %s in the header: %s", record.name, err);
+    }
 }
 
 int main(int argc, char **argv)

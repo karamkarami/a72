@@ -336,9 +336,15 @@ if(RADAR_BUILD_TESTS)
         DEPENDS radar_export_config ${config_inputs}
         VERBATIM)
     add_executable(test_config_header EXCLUDE_FROM_ALL tests/test_config_header.c tools/catalog.c "${channel_header}")
-    target_compile_definitions(test_config_header PRIVATE RADAR_CONFIG_HEADER="${channel_header}")
-    target_link_libraries(test_config_header PRIVATE radar_core)
-    add_test(NAME exported_header COMMAND test_config_header ${CMAKE_CURRENT_BINARY_DIR}/radar_config_channels.bin)
+    target_compile_definitions(test_config_header PRIVATE RADAR_CONFIG_HEADER="${channel_header}"
+                               RADAR_SOURCE_DIR="${CMAKE_CURRENT_SOURCE_DIR}")
+    target_link_libraries(test_config_header PRIVATE radar_board)
+    set(mismatch_reference "${CMAKE_CURRENT_BINARY_DIR}/test_channels_mismatch.bin")
+    add_test(NAME export_channels_mismatch COMMAND radar_export_config --quiet --set "${test_channels}"
+             --set "cfg.modes.active = 0; cfg = apply_radar_mode(cfg);" --out "${mismatch_reference}")
+    set_tests_properties(export_channels_mismatch PROPERTIES FIXTURES_SETUP exported_channels_mismatch)
+    add_test(NAME exported_header COMMAND test_config_header ${CMAKE_CURRENT_BINARY_DIR}/radar_config_channels.bin
+             "${mismatch_reference}")
     # Rebuild against an edited source field with stale precomputed records.
     set(edited_header "${CMAKE_CURRENT_BINARY_DIR}/test_edited_catalog.h")
     add_custom_command(OUTPUT "${edited_header}"
@@ -356,7 +362,7 @@ if(RADAR_BUILD_TESTS)
     add_test(NAME build_catalog_tests COMMAND ${CMAKE_COMMAND} --build "${CMAKE_BINARY_DIR}"
              --config "$<CONFIG>" --target test_config_header test_edited_config)
     set_tests_properties(build_catalog_tests PROPERTIES FIXTURES_SETUP catalog_tests_built)
-    set_tests_properties(exported_header PROPERTIES FIXTURES_REQUIRED "exported_channels;catalog_tests_built")
+    set_tests_properties(exported_header PROPERTIES FIXTURES_REQUIRED "exported_channels;exported_channels_mismatch;catalog_tests_built")
     set_tests_properties(edited_catalog PROPERTIES FIXTURES_REQUIRED catalog_tests_built)
     add_test(NAME tracker_tomht COMMAND test_tracker ${CMAKE_CURRENT_BINARY_DIR}/radar_config_tomht.bin)
     set_tests_properties(tracker_tomht PROPERTIES FIXTURES_REQUIRED exported_tomht)

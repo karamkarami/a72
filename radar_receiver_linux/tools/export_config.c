@@ -2618,35 +2618,38 @@ static RadarConfigRecord *pack_records(char *err, size_t errLen)
             r->cols = (uint32_t)s->cols;
             const int weight = !strcmp(s->name, "W");
             r->isComplex = (uint32_t)(s->cplx || weight);
+            const size_t n = (size_t)s->rows * s->cols;
+            double *data;
             if (!r->isComplex) {
-                r->data = s->re;
+                data = s->re;
                 s->re = NULL;
             } else {
-                const size_t n = (size_t)s->rows * s->cols;
-                double *iq = calloc(n ? n : 1, 2 * sizeof *iq);
-                if (!iq) break;
+                data = calloc(n ? n : 1, 2 * sizeof *data);
+                if (!data) break;
                 for (size_t j = 0; j < n; j++) {
-                    iq[2*j] = s->re[j];
-                    iq[2*j+1] = s->cplx ? s->im[j] : 0.0;
+                    data[2*j] = s->re[j];
+                    data[2*j+1] = s->cplx ? s->im[j] : 0.0;
                 }
-#ifdef RADAR_EXPORT_LIBRARY
-                /* Runtime re-derivation must match a profile loaded from the
-                 * header. The separate .bin writer keeps its original precision. */
-                if (weight) {
-                    RadarNumberFormat format;
-                    int exponent;
-                    if (!radar_numbers_format(iq, 2 * n, 1, &format, &exponent)) {
-                        snprintf(err, errLen, "DBF weights must be finite for complex int16 storage");
-                        free(iq);
-                        free_packed(records, (size_t)i);
-                        return NULL;
-                    }
-                    for (size_t j = 0; j < 2 * n; j++)
-                        iq[j] = scalbn((double)radar_iq16_quantize(iq[j], exponent), exponent);
-                }
-#endif
-                r->data = iq;
             }
+            r->data = data;
+#ifdef RADAR_EXPORT_LIBRARY
+            /* Runtime overrides decode the same fixed coefficients as the header. */
+            if (weight || radar_compression_taps(s->name)) {
+                RadarNumberFormat format;
+                int exponent;
+                const size_t components = n * (1 + r->isComplex);
+                if (!radar_record_numbers_format(s->name, data, components, &format, &exponent)) {
+                    snprintf(err, errLen, "'%s' requires finite fixed-point coefficients", s->name);
+                    free_packed(records, (size_t)i + 1);
+                    return NULL;
+                }
+                for (size_t j = 0; j < components; j++) {
+                    const int64_t code = format == RADAR_IQ16 ? radar_iq16_quantize(data[j], exponent)
+                                                              : radar_fixed_code(data[j], exponent);
+                    data[j] = ldexp((double)code, exponent);
+                }
+            }
+#endif
         }
         if (i == g_nRec) return records;
         free_packed(records, (size_t)i);

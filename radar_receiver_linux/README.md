@@ -110,6 +110,15 @@ the matrix. For normalized weights the exponent is −15 (Q1.15). Thus −1
 is stored as −32768, 0.5 as 16384, and +1 as 32767. A custom matrix with
 larger weights uses a coarser scale if its components need more range.
 
+Matched and mismatch filter coefficients are stored in `short_taps` and
+`long_taps` for each enabled pulse. Both the C and MATLAB exporters use a
+signed integer array with one binary exponent for all its real and imaginary
+components. They preserve the coefficients exactly whenever possible. If a
+single scale cannot represent every component exactly, the exporters round to
+the nearest signed 64-bit code, with ties rounded away from zero. The maximum
+absolute error is half a step at the stored scale. Filter coefficients must be
+finite.
+
 To make a new default configuration from C, build the **radar_export_config**
 target. Its repeatable `--set` option changes settings in memory.
 `--out` selects the output file and defaults to `config/radar_config.h`.

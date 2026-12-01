@@ -25,7 +25,8 @@ static int decode_mode(const RadarCatalog *catalog, const RadarCatalogMode *mode
         }
         const size_t components = (size_t)n * (1 + r->isComplex);
         if (!radar_numbers_valid(&r->values, components) || (r->values.format == RADAR_IQ16 && !r->isComplex) ||
-            (!strcmp(r->name, "W") && r->values.format != RADAR_IQ16)) {
+            (!strcmp(r->name, "W") && r->values.format != RADAR_IQ16) ||
+            (radar_compression_taps(r->name) && r->values.format == RADAR_F64)) {
             if (err && errLen) snprintf(err, errLen, "invalid numeric storage for '%s' in mode %d", r->name, mode->number);
             return -1;
         }

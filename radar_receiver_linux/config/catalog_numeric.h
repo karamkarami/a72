@@ -4,6 +4,7 @@
 #include "catalog_types.h"
 #include <float.h>
 #include <math.h>
+#include <string.h>
 
 static inline double radar_number_at(const RadarNumbers *numbers, size_t index)
 {
@@ -130,6 +131,42 @@ static inline int radar_numbers_format(const double *values, size_t count, int i
     }
     if (*format == RADAR_F64) *exponent = 0;
     return 1;
+}
+
+static inline int radar_compression_taps(const char *name)
+{
+    return !strcmp(name, "short_taps") || !strcmp(name, "long_taps");
+}
+
+/* Preserve an exact fixed representation whenever one exists. If a tap vector
+ * would require floating point, scale its peak into the signed 64-bit range.
+ * Nonfinite taps have no fixed encoding. */
+static inline int radar_record_numbers_format(const char *name, const double *values, size_t count,
+                                              RadarNumberFormat *format, int *exponent)
+{
+    if (!radar_numbers_format(values, count, !strcmp(name, "W"), format, exponent)) return 0;
+    if (*format != RADAR_F64 || !radar_compression_taps(name)) return 1;
+
+    double peak = 0.0;
+    for (size_t i = 0; i < count; i++) {
+        if (!isfinite(values[i])) return 0;
+        peak = fmax(peak, fabs(values[i]));
+    }
+    *format = RADAR_I64;
+    *exponent = 0;
+    if (peak != 0.0) {
+        int peakExponent;
+        frexp(peak, &peakExponent);
+        const int leastBit = DBL_MIN_EXP - DBL_MANT_DIG;
+        *exponent = peakExponent - 63 < leastBit ? leastBit : peakExponent - 63;
+    }
+    return 1;
+}
+
+/* The selected fixed format guarantees that this rounded code is in range. */
+static inline int64_t radar_fixed_code(double value, int exponent)
+{
+    return (int64_t)round(ldexp(value, -exponent));
 }
 
 #endif

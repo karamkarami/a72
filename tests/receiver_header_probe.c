@@ -11,6 +11,8 @@
     fprintf(stderr, "catalog mismatch at line %d: %s\n", __LINE__, #expression); exit(1); \
 } } while (0)
 
+#include "../radar_receiver_linux/tests/check_filter_taps.h"
+
 static const RadarCatalogValue *field(const RadarCatalogGroup *group, const char *name)
 {
     for (size_t i = 0; i < group->count; ++i)
@@ -65,6 +67,9 @@ static void compare_records(FILE *file, const RadarCatalogMode *mode, int expone
                 check_weight(dims[0] ? read_double(file) : 0.0, iq[j].im, exponent);
             }
             ++weights;
+        } else if (!strcmp(r->name, "short_taps") || !strcmp(r->name, "long_taps")) {
+            CHECK(r->isComplex == dims[0]);
+            check_filter_taps(file, &r->values, read_double);
         } else {
             CHECK(r->isComplex == dims[0] && r->values.format != RADAR_IQ16);
             for (size_t j = 0; j < r->values.count; ++j) {
